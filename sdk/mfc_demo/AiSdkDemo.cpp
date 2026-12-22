@@ -305,6 +305,8 @@ class CMainFrame : public CFrameWnd {
   CDC mem_dc_;
   CBitmap mem_bmp_;
   bool mem_dc_ready_ = false;
+  int mem_bmp_w_ = 0;
+  int mem_bmp_h_ = 0;
 
   // Source image (RGB) and displayed preview image (RGB).
   std::vector<uint8_t> img_rgb_;
@@ -715,11 +717,7 @@ void CMainFrame::OnSize(UINT nType, int cx, int cy) {
   CFrameWnd::OnSize(nType, cx, cy);
   if (::IsWindow(m_hWnd) && cx > 0 && cy > 0) {
     LayoutControls(cx, cy);
-    if (mem_dc_ready_) {
-      mem_dc_.DeleteDC();
-      mem_bmp_.DeleteObject();
-      mem_dc_ready_ = false;
-    }
+    // OnPaint recreates the offscreen bitmap when its size no longer matches.
     Invalidate(FALSE);
   }
 }
@@ -780,26 +778,35 @@ void CMainFrame::RenderPreview(HDC dc, const CRect& rc) {
 
 void CMainFrame::OnPaint() {
   CPaintDC pdc(this);
-  // WM_ERASEBKGND is suppressed for flicker-free preview updates, so paint
-  // the rest of the client area here (child controls paint on top afterwards).
   CRect client;
   GetClientRect(&client);
-  pdc.FillSolidRect(&client, ::GetSysColor(COLOR_BTNFACE));
+  if (client.Width() <= 0 || client.Height() <= 0) return;
 
-  CRect rc = preview_rect_;
-  if (rc.Width() <= 0 || rc.Height() <= 0) return;
-
-  // Double buffering: compose the whole preview in an offscreen bitmap and
-  // blit it in one operation, so the window never shows a half-painted frame.
-  if (!mem_dc_ready_) {
+  // Double buffering: compose the entire client area (window background plus
+  // the preview) in an offscreen bitmap and blit it to the screen in a single
+  // operation. In particular the preview rect is never filled on the screen
+  // DC before the image is drawn, which is what caused the white flash.
+  if (!mem_dc_ready_ || mem_bmp_w_ != client.Width() ||
+      mem_bmp_h_ != client.Height()) {
+    if (mem_dc_ready_) {
+      mem_dc_.DeleteDC();
+      mem_bmp_.DeleteObject();
+      mem_dc_ready_ = false;
+    }
     mem_dc_.CreateCompatibleDC(&pdc);
-    mem_bmp_.CreateCompatibleBitmap(&pdc, rc.Width(), rc.Height());
+    mem_bmp_.CreateCompatibleBitmap(&pdc, client.Width(), client.Height());
     mem_dc_.SelectObject(&mem_bmp_);
+    mem_bmp_w_ = client.Width();
+    mem_bmp_h_ = client.Height();
     mem_dc_ready_ = true;
   }
-  CRect local_rc(0, 0, rc.Width(), rc.Height());
-  RenderPreview(mem_dc_.GetSafeHdc(), local_rc);
-  pdc.BitBlt(rc.left, rc.top, rc.Width(), rc.Height(), &mem_dc_, 0, 0, SRCCOPY);
+  // The clip region of CPaintDC limits the BitBlt below to the invalid area.
+  mem_dc_.FillSolidRect(&client, ::GetSysColor(COLOR_BTNFACE));
+  CRect rc = preview_rect_;
+  if (rc.Width() > 0 && rc.Height() > 0) {
+    RenderPreview(mem_dc_.GetSafeHdc(), rc);
+  }
+  pdc.BitBlt(0, 0, client.Width(), client.Height(), &mem_dc_, 0, 0, SRCCOPY);
 }
 
 void CMainFrame::OnDestroy() {
@@ -808,6 +815,8 @@ void CMainFrame::OnDestroy() {
     mem_dc_.DeleteDC();
     mem_bmp_.DeleteObject();
     mem_dc_ready_ = false;
+    mem_bmp_w_ = 0;
+    mem_bmp_h_ = 0;
   }
   MSG msg;
   while (PeekMessage(&msg, m_hWnd, kLiveResultMsg, kLiveResultMsg,
