@@ -15,10 +15,18 @@
 #include <afxwin.h>
 #include <afxdlgs.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <opencv2/imgproc.hpp>
@@ -50,7 +58,9 @@ const UINT kVisionComboId = 1011;
 const UINT kGpuCheckId = 1012;
 const UINT kOpenCameraId = 1013;
 
-const UINT_PTR kCameraTimerId = 1;
+// Posted from MediaPipe's callback thread to the UI thread with a heap
+// allocated LiveOutput* as wParam.
+const UINT kLiveResultMsg = WM_APP + 10;
 
 const wchar_t kModelDirDefault[] = L"models";
 
@@ -185,6 +195,19 @@ CString Fmt(const wchar_t* fmt, ...) {
 
 }  // namespace
 
+// Result of one LIVE_STREAM frame, posted from the inference callback thread
+// to the UI thread.
+struct LiveOutput {
+  uint64_t gen = 0;
+  int module = -1;
+  int64_t timestamp_ms = -1;
+  aisdk::Status status;
+  CString report;
+  std::vector<uint8_t> drawn;
+  int width = 0;
+  int height = 0;
+};
+
 // ===========================================================================
 // Main frame
 // ===========================================================================
@@ -201,7 +224,8 @@ class CMainFrame : public CFrameWnd {
   afx_msg void OnDestroy();
   afx_msg void OnOpenImage();
   afx_msg void OnOpenCamera();
-  afx_msg void OnTimer(UINT_PTR nIDEvent);
+  afx_msg void OnVisionModuleChanged();
+  afx_msg LRESULT OnLiveResult(WPARAM wParam, LPARAM lParam);
   afx_msg void OnRunVision();
   afx_msg void OnSaveResult();
   afx_msg void OnOpenWav();
@@ -216,8 +240,20 @@ class CMainFrame : public CFrameWnd {
   void AppendResult(const CString& text);
   void ClearResult();
   void LoadImageFile(const CString& path);
+  struct LiveModule {
+    int module = -1;
+    // Feeds one frame into the live-stream task (DetectAsync etc.).
+    std::function<aisdk::Status(const aisdk::Image&, int64_t)> push;
+    // Closes the task; called on the UI thread after the capture thread stops.
+    std::function<void()> close;
+  };
+  bool StartCamera();
   void StopCamera();
-  void ProcessCameraFrame();
+  void CameraThreadMain();
+  std::unique_ptr<LiveModule> CreateLiveModule(int module, uint64_t gen);
+  template <typename T>
+  void HandleLiveResult(uint64_t gen, int module,
+                        const aisdk::StreamResult<T>& r);
   aisdk::Status RunVisionModule(int module, CString* report,
                                 std::vector<uint8_t>* drawn);
   void ApplyDelegate(aisdk::ModuleOptions* opts) const;
@@ -270,9 +306,23 @@ class CMainFrame : public CFrameWnd {
   CString wav_name_;
   aisdk::AudioClip wav_clip_;
 
-  // Live camera (OpenCV VideoCapture, DirectShow).
+  // Live camera (OpenCV VideoCapture, DirectShow) feeding a LIVE_STREAM task
+  // through a dedicated capture thread.
   std::unique_ptr<cv::VideoCapture> cam_;
   bool camera_running_ = false;
+  std::unique_ptr<LiveModule> live_;
+  std::atomic<uint64_t> live_gen_{0};
+  std::thread cam_thread_;
+  std::atomic<bool> cam_thread_stop_{false};
+  std::mutex live_mutex_;
+  std::map<int64_t, std::shared_ptr<std::vector<uint8_t>>> pending_frames_;
+  int live_w_ = 0;
+  int live_h_ = 0;
+  int64_t live_ts_ = 0;
+  int64_t live_last_displayed_ts_ = -1;
+  std::atomic<int> live_received_{0};
+  std::atomic<int> live_ok_{0};
+  CString last_live_error_;
   CString last_camera_report_;
 
   CString models_dir_;
@@ -286,7 +336,8 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
   ON_WM_DESTROY()
   ON_BN_CLICKED(kOpenImageId, &CMainFrame::OnOpenImage)
   ON_BN_CLICKED(kOpenCameraId, &CMainFrame::OnOpenCamera)
-  ON_WM_TIMER()
+  ON_CBN_SELCHANGE(kVisionComboId, &CMainFrame::OnVisionModuleChanged)
+  ON_MESSAGE(kLiveResultMsg, &CMainFrame::OnLiveResult)
   ON_BN_CLICKED(kRunVisionId, &CMainFrame::OnRunVision)
   ON_BN_CLICKED(kSaveResultId, &CMainFrame::OnSaveResult)
   ON_BN_CLICKED(kOpenWavId, &CMainFrame::OnOpenWav)
@@ -294,6 +345,209 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
   ON_BN_CLICKED(kRunTextId, &CMainFrame::OnRunText)
   ON_BN_CLICKED(kGpuCheckId, &CMainFrame::OnToggleGpu)
 END_MESSAGE_MAP()
+
+template <typename T>
+void CMainFrame::HandleLiveResult(uint64_t gen, int module,
+                                  const aisdk::StreamResult<T>& r) {
+  if (gen != live_gen_.load()) return;
+  CString report;
+  std::vector<uint8_t> drawn;
+  int w = 0;
+  int h = 0;
+  std::shared_ptr<std::vector<uint8_t>> frame_buf;
+  {
+    std::lock_guard<std::mutex> lock(live_mutex_);
+    auto it = pending_frames_.find(r.timestamp_ms);
+    if (it != pending_frames_.end()) {
+      frame_buf = it->second;
+      pending_frames_.erase(it);
+    }
+    w = live_w_;
+    h = live_h_;
+  }
+  const aisdk::Status st = r.status;
+  if (st.ok() && frame_buf && !frame_buf->empty() && w > 0 && h > 0) {
+    aisdk::Image img;
+    img.width = w;
+    img.height = h;
+    img.channels = 3;
+    img.data = *frame_buf;
+    const T& res = r.result;
+    if constexpr (std::is_same_v<T, aisdk::DetectionResult>) {
+      if (module == 0) {
+        report = Fmt(L"FaceDetector: %zu face(s)", res.detections.size());
+      } else {
+        report =
+            Fmt(L"ObjectDetector: %zu detection(s)", res.detections.size());
+      }
+      for (size_t i = 0; i < res.detections.size(); ++i) {
+        const auto& d = res.detections[i];
+        CString label = L"?";
+        float score = 0.0f;
+        if (!d.categories.empty()) {
+          label = CString(d.categories[0].category_name.c_str());
+          score = d.categories[0].score;
+        }
+        report += Fmt(L"\r\n  #%zu %s (%.2f) bbox=(%d,%d)-(%d,%d)", i + 1,
+                      label.GetString(), score, d.bounding_box.left,
+                      d.bounding_box.top, d.bounding_box.right,
+                      d.bounding_box.bottom);
+      }
+      aisdk::Image out;
+      if (aisdk::vision::DrawDetections(img, res, &out).ok()) {
+        drawn = std::move(out.data);
+      }
+    } else if constexpr (std::is_same_v<
+                             T, aisdk::vision::FaceLandmarkerResult>) {
+      report = Fmt(L"FaceLandmarker: %zu face(s)", res.face_landmarks.size());
+      for (size_t i = 0; i < res.face_landmarks.size(); ++i) {
+        report += Fmt(L"\r\n  #%zu landmarks=%zu", i + 1,
+                      res.face_landmarks[i].landmarks.size());
+      }
+      aisdk::Image out;
+      if (aisdk::vision::DrawLandmarks(img, "face", res.face_landmarks, &out)
+              .ok()) {
+        drawn = std::move(out.data);
+      }
+    } else if constexpr (std::is_same_v<
+                             T, aisdk::vision::HandLandmarkerResult>) {
+      report = Fmt(L"HandLandmarker: %zu hand(s)", res.hand_landmarks.size());
+      for (size_t i = 0; i < res.hand_landmarks.size(); ++i) {
+        report += Fmt(L"\r\n  #%zu landmarks=%zu", i + 1,
+                      res.hand_landmarks[i].landmarks.size());
+        if (i < res.handedness.size() && !res.handedness[i].empty()) {
+          report += Fmt(L", %s (%.2f)",
+                        CString(res.handedness[i][0].category_name.c_str())
+                            .GetString(),
+                        res.handedness[i][0].score);
+        }
+      }
+      aisdk::Image out;
+      if (aisdk::vision::DrawLandmarks(img, "hand", res.hand_landmarks, &out)
+              .ok()) {
+        drawn = std::move(out.data);
+      }
+    } else if constexpr (std::is_same_v<
+                             T, aisdk::vision::PoseLandmarkerResult>) {
+      report = Fmt(L"PoseLandmarker: %zu pose(s)", res.pose_landmarks.size());
+      for (size_t i = 0; i < res.pose_landmarks.size(); ++i) {
+        report += Fmt(L"\r\n  #%zu landmarks=%zu", i + 1,
+                      res.pose_landmarks[i].landmarks.size());
+      }
+      aisdk::Image out;
+      if (aisdk::vision::DrawLandmarks(img, "pose", res.pose_landmarks, &out)
+              .ok()) {
+        drawn = std::move(out.data);
+      }
+    } else if constexpr (std::is_same_v<
+                             T, aisdk::vision::HolisticLandmarkerResult>) {
+      report = Fmt(
+          L"HolisticLandmarker: face=%zu, pose=%zu, left_hand=%zu, "
+          L"right_hand=%zu",
+          res.face_landmarks.landmarks.size(),
+          res.pose_landmarks.landmarks.size(),
+          res.left_hand_landmarks.landmarks.size(),
+          res.right_hand_landmarks.landmarks.size());
+      std::vector<aisdk::LandmarkList> lists;
+      if (!res.face_landmarks.landmarks.empty()) {
+        lists.push_back(res.face_landmarks);
+      }
+      if (!res.pose_landmarks.landmarks.empty()) {
+        lists.push_back(res.pose_landmarks);
+      }
+      if (!res.left_hand_landmarks.landmarks.empty()) {
+        lists.push_back(res.left_hand_landmarks);
+      }
+      if (!res.right_hand_landmarks.landmarks.empty()) {
+        lists.push_back(res.right_hand_landmarks);
+      }
+      if (!lists.empty()) {
+        aisdk::Image out;
+        if (aisdk::vision::DrawLandmarks(img, "pose", lists, &out).ok()) {
+          drawn = std::move(out.data);
+        }
+      }
+    } else if constexpr (std::is_same_v<
+                             T, aisdk::vision::GestureRecognizerResult>) {
+      report = Fmt(L"GestureRecognizer: %zu hand(s)", res.gestures.size());
+      for (size_t i = 0; i < res.gestures.size(); ++i) {
+        CString g = L"-";
+        if (!res.gestures[i].empty()) {
+          g = CString(res.gestures[i][0].category_name.c_str());
+        }
+        CString h = L"-";
+        if (i < res.handedness.size() && !res.handedness[i].empty()) {
+          h = CString(res.handedness[i][0].category_name.c_str());
+        }
+        report += Fmt(L"\r\n  #%zu gesture=%s (%s)", i + 1, g.GetString(),
+                      h.GetString());
+      }
+      aisdk::Image out;
+      if (aisdk::vision::DrawLandmarks(img, "hand", res.hand_landmarks, &out)
+              .ok()) {
+        drawn = std::move(out.data);
+      }
+    } else if constexpr (std::is_same_v<T, aisdk::ClassificationResult>) {
+      report = L"ImageClassifier:";
+      for (size_t h = 0; h < res.classifications.size(); ++h) {
+        for (size_t i = 0; i < res.classifications[h].size(); ++i) {
+          const auto& c = res.classifications[h][i];
+          report += Fmt(L"\r\n  %s: %.3f",
+                        CString(c.display_name.empty()
+                                    ? c.category_name.c_str()
+                                    : c.display_name.c_str())
+                            .GetString(),
+                        c.score);
+        }
+      }
+    } else if constexpr (std::is_same_v<T, aisdk::EmbeddingResult>) {
+      report = Fmt(L"ImageEmbedder: %zu embedding head(s)",
+                   res.embeddings.size());
+      if (!res.embeddings.empty()) {
+        const auto& v = res.embeddings[0].float_embedding;
+        report += Fmt(L"\r\n  dim=%zu", v.size());
+        CString first;
+        const size_t n = v.size() < 8 ? v.size() : 8;
+        for (size_t i = 0; i < n; ++i) first += Fmt(L" %.4f", v[i]);
+        report += L"\r\n  first values:" + first;
+      }
+    } else if constexpr (std::is_same_v<T, aisdk::SegmentationResult>) {
+      report = Fmt(L"ImageSegmenter: mask=%dx%d, classes=%zu, labels=%zu",
+                   res.width, res.height, res.confidence_masks.size(),
+                   res.labels.size());
+      if (!res.category_mask.empty() &&
+          res.width == img.width && res.height == img.height) {
+        drawn = *frame_buf;
+        for (int y = 0; y < img.height; ++y) {
+          for (int x = 0; x < img.width; ++x) {
+            const size_t p = static_cast<size_t>(y) * img.width + x;
+            const uint8_t cls = res.category_mask[p];
+            const uint8_t r = static_cast<uint8_t>((cls * 53 + 40) % 256);
+            const uint8_t g = static_cast<uint8_t>((cls * 97 + 120) % 256);
+            const uint8_t b = static_cast<uint8_t>((cls * 151 + 200) % 256);
+            uint8_t* px = &drawn[p * 3];
+            px[0] = static_cast<uint8_t>((px[0] + r) / 2);
+            px[1] = static_cast<uint8_t>((px[1] + g) / 2);
+            px[2] = static_cast<uint8_t>((px[2] + b) / 2);
+          }
+        }
+      }
+    }
+    if (drawn.empty()) drawn = *frame_buf;
+  }
+  auto* out = new LiveOutput();
+  out->gen = gen;
+  out->module = module;
+  out->timestamp_ms = r.timestamp_ms;
+  out->status = st;
+  out->report = std::move(report);
+  out->drawn = std::move(drawn);
+  out->width = w;
+  out->height = h;
+  if (!PostMessage(kLiveResultMsg, reinterpret_cast<WPARAM>(out), 0)) {
+    delete out;
+  }
+}
 
 CMainFrame::CMainFrame() {
   exe_dir_ = ExeDir();
@@ -511,6 +765,11 @@ void CMainFrame::OnPaint() {
 
 void CMainFrame::OnDestroy() {
   StopCamera();
+  MSG msg;
+  while (PeekMessage(&msg, m_hWnd, kLiveResultMsg, kLiveResultMsg,
+                     PM_REMOVE)) {
+    delete reinterpret_cast<LiveOutput*>(msg.wParam);
+  }
   auto close = [](auto& ptr) {
     if (ptr) {
       ptr->Close();
@@ -606,36 +865,88 @@ void CMainFrame::OnOpenCamera() {
                   MB_ICONERROR);
     return;
   }
+  if (!StartCamera()) {
+    if (!last_live_error_.IsEmpty()) {
+      AfxMessageBox(last_live_error_, MB_ICONERROR);
+    } else {
+      AfxMessageBox(L"Failed to open the camera (index 0). Check that the "
+                    L"camera is connected and not used by another app.",
+                    MB_ICONERROR);
+    }
+  }
+}
+
+bool CMainFrame::StartCamera() {
+  if (camera_running_) return true;
+  if (models_dir_.IsEmpty()) {
+    last_live_error_ = L"Models directory not found. Pass --models=<dir>.";
+    return false;
+  }
+  const int module = combo_vision_.GetCurSel();
+  if (module < 0) {
+    last_live_error_ = L"No vision module selected.";
+    return false;
+  }
   auto cap = std::make_unique<cv::VideoCapture>();
   // DirectShow first (reliable on Windows), then fall back to other backends.
   bool opened = cap->open(0, cv::CAP_DSHOW);
   if (!opened) opened = cap->open(0, cv::CAP_MSMF);
   if (!opened) opened = cap->open(0);
   if (!opened) {
-    AfxMessageBox(L"Failed to open the camera (index 0). Check that the "
-                  L"camera is connected and not used by another app.",
-                  MB_ICONERROR);
-    return;
+    last_live_error_ = L"Failed to open the camera (index 0).";
+    return false;
   }
   cap->set(cv::CAP_PROP_FRAME_WIDTH, 640);
   cap->set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+
+  last_live_error_.Empty();
+  live_gen_.fetch_add(1);
+  const uint64_t gen = live_gen_.load();
+  live_ = CreateLiveModule(module, gen);
+  if (!live_) {
+    if (last_live_error_.IsEmpty()) {
+      last_live_error_ = L"Failed to create the live-stream vision module.";
+    }
+    return false;
+  }
   cam_ = std::move(cap);
-  camera_running_ = true;
+  {
+    std::lock_guard<std::mutex> lock(live_mutex_);
+    pending_frames_.clear();
+    live_w_ = 0;
+    live_h_ = 0;
+  }
+  live_ts_ = 0;
+  live_last_displayed_ts_ = -1;
+  live_received_.store(0);
+  live_ok_.store(0);
   last_camera_report_.Empty();
+  camera_running_ = true;
+  cam_thread_stop_.store(false);
+  cam_thread_ = std::thread(&CMainFrame::CameraThreadMain, this);
   btn_open_camera_.SetWindowTextW(L"Stop Camera");
   ClearResult();
   SetStatus(L"Camera: starting...");
-  SetTimer(kCameraTimerId, 50, nullptr);
+  return true;
 }
 
 void CMainFrame::StopCamera() {
-  if (camera_running_) {
-    KillTimer(kCameraTimerId);
-    camera_running_ = false;
+  if (!camera_running_ && !cam_ && !live_) return;
+  camera_running_ = false;
+  cam_thread_stop_.store(true);
+  if (cam_thread_.joinable()) cam_thread_.join();
+  live_gen_.fetch_add(1);
+  if (live_) {
+    if (live_->close) live_->close();
+    live_.reset();
   }
   if (cam_) {
     if (cam_->isOpened()) cam_->release();
     cam_.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lock(live_mutex_);
+    pending_frames_.clear();
   }
   if (::IsWindow(btn_open_camera_.m_hWnd)) {
     btn_open_camera_.SetWindowTextW(L"Open Camera");
@@ -643,72 +954,362 @@ void CMainFrame::StopCamera() {
   SetStatus(L"Camera stopped");
 }
 
-void CMainFrame::OnTimer(UINT_PTR nIDEvent) {
-  if (nIDEvent == kCameraTimerId) {
-    ProcessCameraFrame();
-    return;
+void CMainFrame::CameraThreadMain() {
+  while (!cam_thread_stop_.load()) {
+    if (!cam_ || !cam_->isOpened()) break;
+    cv::Mat frame;
+    if (!cam_->read(frame) || frame.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
+    cv::Mat rgb;
+    if (frame.channels() == 4) {
+      cv::cvtColor(frame, rgb, cv::COLOR_BGRA2RGB);
+    } else if (frame.channels() == 1) {
+      cv::cvtColor(frame, rgb, cv::COLOR_GRAY2RGB);
+    } else {
+      cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
+    }
+    if (rgb.depth() != CV_8U) rgb.convertTo(rgb, CV_8U);
+    if (!rgb.isContinuous()) rgb = rgb.clone();
+    const int w = rgb.cols;
+    const int h = rgb.rows;
+    if (w <= 0 || h <= 0) continue;
+    auto buf = std::make_shared<std::vector<uint8_t>>(
+        rgb.data, rgb.data + static_cast<size_t>(w) * h * 3);
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const int64_t ts = std::max<int64_t>(live_ts_ + 1, now_ms);
+    live_ts_ = ts;
+    {
+      std::lock_guard<std::mutex> lock(live_mutex_);
+      pending_frames_[ts] = buf;
+      live_w_ = w;
+      live_h_ = h;
+      // Bound the pending frame map if callbacks fall behind.
+      while (pending_frames_.size() > 8) {
+        pending_frames_.erase(pending_frames_.begin());
+      }
+    }
+    LiveModule* live = live_.get();
+    aisdk::Status st;
+    if (live && live->push) {
+      aisdk::Image img;
+      img.width = w;
+      img.height = h;
+      img.channels = 3;
+      img.data = *buf;
+      st = live->push(img, ts);
+    } else {
+      st = aisdk::Status::Error(9, "live module not initialized");
+    }
+    if (!st.ok()) {
+      auto* out = new LiveOutput();
+      out->gen = live_gen_.load();
+      out->module = live ? live->module : -1;
+      out->timestamp_ms = ts;
+      out->status = st;
+      out->width = w;
+      out->height = h;
+      if (!PostMessage(kLiveResultMsg, reinterpret_cast<WPARAM>(out), 0)) {
+        delete out;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
   }
-  CFrameWnd::OnTimer(nIDEvent);
 }
 
-void CMainFrame::ProcessCameraFrame() {
-  if (!camera_running_ || !cam_ || !cam_->isOpened()) return;
-  cv::Mat frame;
-  if (!cam_->read(frame) || frame.empty()) {
-    SetStatus(L"Camera: failed to read a frame");
-    return;
+std::unique_ptr<CMainFrame::LiveModule> CMainFrame::CreateLiveModule(
+    int module, uint64_t gen) {
+  auto lm = std::make_unique<LiveModule>();
+  lm->module = module;
+  aisdk::Status st;
+  switch (module) {
+    case 0: {  // Face Detector
+      aisdk::vision::FaceDetectorOptions o;
+      o.model_path = ToAnsi(ModelPath(L"face_detection_short_range.tflite"));
+      ApplyDelegate(&o);
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<aisdk::DetectionResult>&
+                                  r) { HandleLiveResult(gen, 0, r); };
+      std::unique_ptr<aisdk::vision::IFaceDetector> tmp;
+      st = aisdk::vision::CreateFaceDetector(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IFaceDetector> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 1: {  // Face Landmarker
+      aisdk::vision::FaceLandmarkerOptions o;
+      o.model_path =
+          ToAnsi(ModelPath(L"face_landmarker_v2_with_blendshapes.task"));
+      ApplyDelegate(&o);
+      o.output_face_blendshapes = true;
+      o.output_facial_transformation_matrixes = true;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::vision::FaceLandmarkerResult>& r) {
+        HandleLiveResult(gen, 1, r);
+      };
+      std::unique_ptr<aisdk::vision::IFaceLandmarker> tmp;
+      st = aisdk::vision::CreateFaceLandmarker(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IFaceLandmarker> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 2: {  // Hand Landmarker
+      aisdk::vision::HandLandmarkerOptions o;
+      o.model_path = ToAnsi(ModelPath(L"hand_landmarker.task"));
+      ApplyDelegate(&o);
+      o.num_hands = 2;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::vision::HandLandmarkerResult>& r) {
+        HandleLiveResult(gen, 2, r);
+      };
+      std::unique_ptr<aisdk::vision::IHandLandmarker> tmp;
+      st = aisdk::vision::CreateHandLandmarker(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IHandLandmarker> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 3: {  // Pose Landmarker
+      aisdk::vision::PoseLandmarkerOptions o;
+      o.model_path = ToAnsi(ModelPath(L"pose_landmarker.task"));
+      ApplyDelegate(&o);
+      o.output_segmentation_masks = true;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::vision::PoseLandmarkerResult>& r) {
+        HandleLiveResult(gen, 3, r);
+      };
+      std::unique_ptr<aisdk::vision::IPoseLandmarker> tmp;
+      st = aisdk::vision::CreatePoseLandmarker(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IPoseLandmarker> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 4: {  // Holistic Landmarker
+      aisdk::vision::HolisticLandmarkerOptions o;
+      o.model_path = ToAnsi(ModelPath(L"holistic_landmarker.task"));
+      ApplyDelegate(&o);
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback =
+          [this, gen](const aisdk::StreamResult<
+                      aisdk::vision::HolisticLandmarkerResult>& r) {
+            HandleLiveResult(gen, 4, r);
+          };
+      std::unique_ptr<aisdk::vision::IHolisticLandmarker> tmp;
+      st = aisdk::vision::CreateHolisticLandmarker(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IHolisticLandmarker> det =
+            std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 5: {  // Gesture Recognizer
+      aisdk::vision::GestureRecognizerOptions o;
+      o.model_path = ToAnsi(ModelPath(L"gesture_recognizer.task"));
+      ApplyDelegate(&o);
+      o.num_hands = 2;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::vision::GestureRecognizerResult>& r) {
+        HandleLiveResult(gen, 5, r);
+      };
+      std::unique_ptr<aisdk::vision::IGestureRecognizer> tmp;
+      st = aisdk::vision::CreateGestureRecognizer(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IGestureRecognizer> det =
+            std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->RecognizeAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 6: {  // Object Detector
+      aisdk::vision::ObjectDetectorOptions o;
+      o.model_path = ToAnsi(
+          ModelPath(L"coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.tflite"));
+      ApplyDelegate(&o);
+      o.max_results = 10;
+      o.score_threshold = 0.3f;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<aisdk::DetectionResult>&
+                                  r) { HandleLiveResult(gen, 6, r); };
+      std::unique_ptr<aisdk::vision::IObjectDetector> tmp;
+      st = aisdk::vision::CreateObjectDetector(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IObjectDetector> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->DetectAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 7: {  // Image Classifier
+      aisdk::vision::ImageClassifierOptions o;
+      o.model_path = ToAnsi(ModelPath(L"mobilenet_v2_1.0_224.tflite"));
+      ApplyDelegate(&o);
+      o.max_results = 5;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::ClassificationResult>& r) {
+        HandleLiveResult(gen, 7, r);
+      };
+      std::unique_ptr<aisdk::vision::IImageClassifier> tmp;
+      st = aisdk::vision::CreateImageClassifier(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IImageClassifier> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->ClassifyAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 8: {  // Image Embedder
+      aisdk::vision::ImageEmbedderOptions o;
+      o.model_path =
+          ToAnsi(ModelPath(L"mobilenet_v3_small_100_224_embedder.tflite"));
+      ApplyDelegate(&o);
+      o.l2_normalize = true;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<aisdk::EmbeddingResult>&
+                                  r) { HandleLiveResult(gen, 8, r); };
+      std::unique_ptr<aisdk::vision::IImageEmbedder> tmp;
+      st = aisdk::vision::CreateImageEmbedder(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IImageEmbedder> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->EmbedAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    case 9: {  // Image Segmenter
+      aisdk::vision::ImageSegmenterOptions o;
+      o.model_path = ToAnsi(ModelPath(L"deeplabv3.tflite"));
+      ApplyDelegate(&o);
+      o.output_category_mask = true;
+      o.output_confidence_masks = true;
+      o.running_mode = aisdk::RunningMode::kLiveStream;
+      o.result_callback = [this, gen](
+                              const aisdk::StreamResult<
+                                  aisdk::SegmentationResult>& r) {
+        HandleLiveResult(gen, 9, r);
+      };
+      std::unique_ptr<aisdk::vision::IImageSegmenter> tmp;
+      st = aisdk::vision::CreateImageSegmenter(o, &tmp);
+      if (st.ok()) {
+        std::shared_ptr<aisdk::vision::IImageSegmenter> det = std::move(tmp);
+        lm->push = [det](const aisdk::Image& img, int64_t ts) {
+          return det->SegmentAsync(img, ts);
+        };
+        lm->close = [det]() { det->Close(); };
+      }
+      break;
+    }
+    default:
+      st = aisdk::Status::Error(3, "unknown module");
   }
-  cv::Mat rgb;
-  if (frame.channels() == 4) {
-    cv::cvtColor(frame, rgb, cv::COLOR_BGRA2RGB);
-  } else if (frame.channels() == 1) {
-    cv::cvtColor(frame, rgb, cv::COLOR_GRAY2RGB);
-  } else {
-    cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
+  if (!st.ok()) {
+    last_live_error_ = CString(st.message.c_str());
+    return nullptr;
   }
-  if (rgb.depth() != CV_8U) rgb.convertTo(rgb, CV_8U);
-  if (!rgb.isContinuous()) rgb = rgb.clone();
-  img_w_ = rgb.cols;
-  img_h_ = rgb.rows;
-  const size_t bytes =
-      static_cast<size_t>(rgb.cols) * static_cast<size_t>(rgb.rows) * 3;
-  img_rgb_.assign(rgb.data, rgb.data + bytes);
+  return lm;
+}
 
-  const int module = combo_vision_.GetCurSel();
-  CString report;
-  std::vector<uint8_t> drawn;
-  aisdk::Status st = aisdk::Status::Error(3, "no vision module selected");
+void CMainFrame::OnVisionModuleChanged() {
+  if (!camera_running_) return;
+  // Running mode and the live task are fixed at creation: restart the
+  // pipeline with the newly selected module.
+  StopCamera();
+  if (models_dir_.IsEmpty()) return;
+  if (!StartCamera() && !last_live_error_.IsEmpty()) {
+    SetStatus(L"Camera restart failed: " + last_live_error_);
+  }
+}
+
+LRESULT CMainFrame::OnLiveResult(WPARAM wParam, LPARAM /*lParam*/) {
+  std::unique_ptr<LiveOutput> out(reinterpret_cast<LiveOutput*>(wParam));
+  if (!out) return 0;
+  if (out->gen != live_gen_.load() || !camera_running_) return 0;
+  live_received_.fetch_add(1);
+  if (!out->status.ok()) {
+    CString item;
+    if (out->module >= 0 && out->module < combo_vision_.GetCount()) {
+      combo_vision_.GetLBText(out->module, item);
+    }
+    CString text = L"=== " + item + L" ===\r\nFAILED: code=" +
+                   Fmt(L"%d ", out->status.code) +
+                   CString(out->status.message.c_str());
+    if (text != last_camera_report_) {
+      edit_result_.SetWindowTextW(text);
+      last_camera_report_ = text;
+    }
+    SetStatus(Fmt(L"Camera error: %s", item.GetString()));
+    return 0;
+  }
+  live_ok_.fetch_add(1);
+  if (out->timestamp_ms < live_last_displayed_ts_) return 0;
+  live_last_displayed_ts_ = out->timestamp_ms;
+  if (!out->drawn.empty() && out->width > 0 && out->height > 0) {
+    prev_rgb_ = std::move(out->drawn);
+    prev_w_ = out->width;
+    prev_h_ = out->height;
+    InvalidateRect(preview_rect_, FALSE);
+  }
   CString item;
-  if (module >= 0) {
-    combo_vision_.GetLBText(module, item);
-    st = RunVisionModule(module, &report, &drawn);
+  if (out->module >= 0 && out->module < combo_vision_.GetCount()) {
+    combo_vision_.GetLBText(out->module, item);
   }
-
-  prev_w_ = img_w_;
-  prev_h_ = img_h_;
-  if (st.ok() && !drawn.empty()) {
-    prev_rgb_ = std::move(drawn);
-  } else {
-    prev_rgb_ = img_rgb_;
-  }
-  InvalidateRect(preview_rect_, FALSE);
-
-  CString text;
-  if (st.ok()) {
-    text = L"=== " + item + L" ===\r\n" + report;
-  } else {
-    text = L"=== " + item + L" ===\r\nFAILED: code=" + Fmt(L"%d ", st.code) +
-           CString(st.message.c_str());
-  }
-  // Only touch the edit control when the text changes, to avoid flicker at
-  // camera frame rate.
+  CString text = L"=== " + item + L" ===\r\n" + out->report;
   if (text != last_camera_report_) {
     edit_result_.SetWindowTextW(text);
     edit_result_.LineScroll(edit_result_.GetLineCount());
     last_camera_report_ = text;
   }
-  SetStatus(Fmt(L"Camera %dx%d | %s%s", img_w_, img_h_, item.GetString(),
-                st.ok() ? L"" : L" (error)"));
+  SetStatus(Fmt(L"Camera %dx%d | %s (live)", out->width, out->height,
+                item.GetString()));
+  return 0;
 }
 
 void CMainFrame::OnSaveResult() {
@@ -749,6 +1350,7 @@ void CMainFrame::OnOpenWav() {
 void CMainFrame::OnToggleGpu() {
   // The delegate is chosen when a module is created: drop cached modules so
   // the next run picks up the newly selected delegate.
+  if (camera_running_) StopCamera();
   face_det_.reset();
   face_lm_.reset();
   hand_lm_.reset();
@@ -1258,39 +1860,30 @@ void CMainFrame::RunCameraSelfTest(const CString& out_report_path) {
     finish();
     return;
   }
-  OnOpenCamera();
-  if (!camera_running_) {
-    write(L"CAMTEST FAILED: camera did not start\r\n");
-    finish();
-    return;
-  }
-  write(L"CAMTEST camera opened\r\n");
-  cv::Mat frame;
-  for (int i = 0; i < 10; ++i) {
-    if (cam_->read(frame) && !frame.empty()) break;
-    Sleep(50);
-  }
-  if (frame.empty()) {
-    write(L"CAMTEST FAILED: no frame read\r\n");
-    StopCamera();
-    finish();
-    return;
-  }
-  cv::Mat rgb;
-  cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
-  if (!rgb.isContinuous()) rgb = rgb.clone();
-  img_w_ = rgb.cols;
-  img_h_ = rgb.rows;
-  img_rgb_.assign(rgb.data,
-                  rgb.data + static_cast<size_t>(rgb.cols) * rgb.rows * 3);
-  write(Fmt(L"CAMTEST frame %dx%d\r\n", img_w_, img_h_));
-
   combo_vision_.SetCurSel(0);  // Face Detector
-  CString rep;
-  std::vector<uint8_t> drawn;
-  auto st = RunVisionModule(0, &rep, &drawn);
-  write(Fmt(L"CAMTEST FaceDetector: %s drawn=%zu\r\n",
-            st.ok() ? L"OK" : L"FAIL", drawn.size()));
+  if (!StartCamera()) {
+    write(Fmt(L"CAMTEST FAILED: camera did not start (%s)\r\n",
+              last_live_error_.GetString()));
+    finish();
+    return;
+  }
+  write(L"CAMTEST camera opened (live stream)\r\n");
+  MSG msg;
+  const ULONG_PTR start = GetTickCount64();
+  while (GetTickCount64() - start < 8000 && live_received_.load() == 0) {
+    while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessage(&msg);
+    }
+    Sleep(10);
+  }
+  if (live_ok_.load() > 0) {
+    write(Fmt(L"CAMTEST FaceDetector live result: OK (received=%d)\r\n",
+              live_received_.load()));
+  } else {
+    write(Fmt(L"CAMTEST FAILED: no live result within 8s (received=%d)\r\n",
+              live_received_.load()));
+  }
   write(L"CAMTEST DONE\r\n");
   StopCamera();
   finish();
