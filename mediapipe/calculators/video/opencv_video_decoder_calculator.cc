@@ -110,7 +110,9 @@ class OpenCvVideoDecoderCalculator : public CalculatorBase {
       return mediapipe::InvalidArgumentErrorBuilder(MEDIAPIPE_LOC)
              << "Fail to open video file at " << input_file_path;
     }
+#if CV_VERSION_MAJOR > 4 || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5)
     cap_->set(cv::CAP_PROP_ORIENTATION_AUTO, true);
+#endif  // CV_VERSION_MAJOR > 4 || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5)
     width_ = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_WIDTH));
     height_ = static_cast<int>(cap_->get(cv::CAP_PROP_FRAME_HEIGHT));
     double fps = static_cast<double>(cap_->get(cv::CAP_PROP_FPS));

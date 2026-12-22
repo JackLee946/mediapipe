@@ -47,7 +47,12 @@ inline float Int16SampleToFloat(int16_t data) {
 }
 
 namespace port {
+#if defined(_MSC_VER)
+// MSVC does not define the GCC/Clang endianness macros.
+constexpr bool kLittleEndian = true;  // Windows targets are little-endian.
+#else
 constexpr bool kLittleEndian = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+#endif
 }  // namespace port
 
 // Handles moving the data index forward, validating the arguments, and avoiding

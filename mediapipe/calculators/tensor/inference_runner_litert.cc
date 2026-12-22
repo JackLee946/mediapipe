@@ -488,15 +488,16 @@ InferenceRunnerLiteRt::Create(
     metal_device = helper.mtlDevice ?: metal_command_queue.device;
   }
 #endif  // MEDIAPIPE_METAL_ENABLED
-  ABSL_ASSIGN_OR_RETURN(auto environment, InitializeLiteRtEnvironment(
-                                              options, gl_context.get(),
+  auto environment_or = InitializeLiteRtEnvironment(options, gl_context.get(),
 #if MEDIAPIPE_METAL_ENABLED
-                                              metal_command_queue, metal_device,
+                                                    metal_command_queue,
+                                                    metal_device,
 #endif  // MEDIAPIPE_METAL_ENABLED
 #if defined(__EMSCRIPTEN__)
-                                              webgpu_service,
+                                                    webgpu_service,
 #endif  // __EMSCRIPTEN__
-                                              system_handles));
+                                                    system_handles);
+  ABSL_ASSIGN_OR_RETURN(auto environment, std::move(environment_or));
 
   // LiteRT does not copy the model buffer, so the model packet must outlive
   // the compiled model -- except in the fully-accelerated GPU case, where

@@ -573,7 +573,8 @@ new_local_repository(
 new_local_repository(
     name = "windows_opencv",
     build_file = "@//third_party:opencv_windows.BUILD",
-    path = "C:\\opencv\\build",
+    # Local build: OpenCV 3.4.10 prebuilt kept alongside the repo.
+    path = "E:\\git\\AI-Media\\deps\\opencv\\build",
 )
 
 # protobuf requires @system_python in WORKSPACE
@@ -749,7 +750,11 @@ http_archive(
     build_file = "@//third_party:eigen.BUILD",
     sha256 = EIGEN_SHA256,
     strip_prefix = "eigen-{commit}".format(commit = EIGEN_COMMIT),
-    urls = ["https://gitlab.com/libeigen/eigen/-/archive/{commit}/eigen-{commit}.tar.gz".format(commit = EIGEN_COMMIT)],
+    # Local build: gitlab.com returns 403 here; cached copy in deps/eigen (sha256 verified).
+    urls = [
+        "file:///E:/git/AI-Media/deps/eigen/eigen-ea13a98.tar.gz",
+        "https://gitlab.com/libeigen/eigen/-/archive/{commit}/eigen-{commit}.tar.gz".format(commit = EIGEN_COMMIT),
+    ],
 )
 
 # Halide

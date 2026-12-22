@@ -17,6 +17,12 @@ config_setting(
     values = {"compilation_mode": "dbg"},
 )
 
+# Local: the default compilation_mode is fastbuild; use the release binaries.
+config_setting(
+    name = "fastbuild",
+    values = {"compilation_mode": "fastbuild"},
+)
+
 # The following build rule assumes that the executable "opencv-3.4.10-vc14_vc15.exe"
 # is downloaded and the files are extracted to local.
 # If you install OpenCV separately, please modify the build rule accordingly.
@@ -24,6 +30,10 @@ cc_library(
     name = "opencv",
     srcs = select({
         ":opt_build": [
+            "x64/vc15/lib/opencv_world" + OPENCV_VERSION + ".lib",
+            "x64/vc15/bin/opencv_world" + OPENCV_VERSION + ".dll",
+        ],
+        ":fastbuild": [
             "x64/vc15/lib/opencv_world" + OPENCV_VERSION + ".lib",
             "x64/vc15/bin/opencv_world" + OPENCV_VERSION + ".dll",
         ],

@@ -85,6 +85,13 @@ class Image {
 
   // Creates an Image representing the same image content as the input GPU
   // buffer in platform-specific representations.
+  // Local: the GpuBuffer constructor is kept available in CPU-only builds too,
+  // so that "empty GPU image" / GPU-input detection paths behave the same way
+  // under MEDIAPIPE_DISABLE_GPU.
+  explicit Image(mediapipe::GpuBuffer gpu_buffer) {
+    use_gpu_ = true;
+    gpu_buffer_ = gpu_buffer;
+  }
 #if !MEDIAPIPE_DISABLE_GPU
 #if MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER
   explicit Image(CFHolder<CVPixelBufferRef> pixel_buffer)
@@ -95,10 +102,6 @@ class Image {
   explicit Image(mediapipe::GlTextureBufferSharedPtr texture_buffer)
       : Image(mediapipe::GpuBuffer(std::move(texture_buffer))) {}
 #endif  // MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER
-  explicit Image(mediapipe::GpuBuffer gpu_buffer) {
-    use_gpu_ = true;
-    gpu_buffer_ = gpu_buffer;
-  }
 
   // GPU getters.
 #if MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER

@@ -426,37 +426,57 @@ struct First {
   using type = T;
 };
 
-template <typename T, int&... DoNotSpecify, typename F>
-auto VisitPacketOrDie(F&& visitor, const mediapipe::Packet& packet) {
-  return std::forward<F>(visitor)(packet.Get<T>());
-}
+// MSVC (C3547) cannot handle a deduced template parameter that follows a
+// template parameter pack, so dispatch through a struct instead of the
+// `int&... DoNotSpecify` sentinel used on other compilers.
+template <typename... Ts>
+struct PacketOrDieVisitor;
 
-template <typename T, typename U, typename... Rest, int&... DoNotSpecify,
-          typename F>
-auto VisitPacketOrDie(F&& visitor, const mediapipe::Packet& packet) {
-  if (packet.ValidateAsType<T>().ok()) {
+template <typename T>
+struct PacketOrDieVisitor<T> {
+  template <typename F>
+  static auto Visit(F&& visitor, const mediapipe::Packet& packet) {
     return std::forward<F>(visitor)(packet.Get<T>());
-  } else {
-    return VisitPacketOrDie<U, Rest...>(std::forward<F>(visitor), packet);
   }
-}
+};
 
-template <typename T, int&... DoNotSpecify, typename F>
-auto VisitPacketAsPacketOrDie(F&& visitor, const mediapipe::Packet& packet) {
-  ABSL_CHECK_OK(packet.ValidateAsType<T>());
-  return std::forward<F>(visitor)(WrapLegacyPacket<T>(packet).value());
-}
+template <typename T, typename U, typename... Rest>
+struct PacketOrDieVisitor<T, U, Rest...> {
+  template <typename F>
+  static auto Visit(F&& visitor, const mediapipe::Packet& packet) {
+    if (packet.ValidateAsType<T>().ok()) {
+      return std::forward<F>(visitor)(packet.Get<T>());
+    } else {
+      return PacketOrDieVisitor<U, Rest...>::Visit(std::forward<F>(visitor),
+                                                  packet);
+    }
+  }
+};
 
-template <typename T, typename U, typename... Rest, int&... DoNotSpecify,
-          typename F>
-auto VisitPacketAsPacketOrDie(F&& visitor, const mediapipe::Packet& packet) {
-  if (packet.ValidateAsType<T>().ok()) {
+template <typename... Ts>
+struct PacketAsPacketOrDieVisitor;
+
+template <typename T>
+struct PacketAsPacketOrDieVisitor<T> {
+  template <typename F>
+  static auto Visit(F&& visitor, const mediapipe::Packet& packet) {
+    ABSL_CHECK_OK(packet.ValidateAsType<T>());
     return std::forward<F>(visitor)(WrapLegacyPacket<T>(packet).value());
-  } else {
-    return VisitPacketAsPacketOrDie<U, Rest...>(std::forward<F>(visitor),
-                                                packet);
   }
-}
+};
+
+template <typename T, typename U, typename... Rest>
+struct PacketAsPacketOrDieVisitor<T, U, Rest...> {
+  template <typename F>
+  static auto Visit(F&& visitor, const mediapipe::Packet& packet) {
+    if (packet.ValidateAsType<T>().ok()) {
+      return std::forward<F>(visitor)(WrapLegacyPacket<T>(packet).value());
+    } else {
+      return PacketAsPacketOrDieVisitor<U, Rest...>::Visit(
+          std::forward<F>(visitor), packet);
+    }
+  }
+};
 
 }  // namespace internal
 
@@ -493,7 +513,7 @@ auto Input<ContextSpecializer, OneOf<PayloadTs...>>::VisitOrDie(
                       std::invoke_result_t<Visitor, const PayloadTs&>> &&
        ...),
       "All visitor overloads must have the same return type");
-  return internal::VisitPacketOrDie<PayloadTs...>(
+  return internal::PacketOrDieVisitor<PayloadTs...>::Visit(
       std::forward<Visitor>(visitor),
       holder_->context->Inputs().Get(Tag(), Index()).Value());
 }
@@ -514,7 +534,7 @@ auto Input<ContextSpecializer, OneOf<PayloadTs...>>::VisitAsPacketOrDie(
                       std::invoke_result_t<Visitor, Packet<PayloadTs>>> &&
        ...),
       "All visitor overloads must have the same return type");
-  return internal::VisitPacketAsPacketOrDie<PayloadTs...>(
+  return internal::PacketAsPacketOrDieVisitor<PayloadTs...>::Visit(
       std::forward<Visitor>(visitor),
       holder_->context->Inputs().Get(Tag(), Index()).Value());
 }

@@ -106,6 +106,8 @@ class Graph;
 // ```
 class GenericGraph;
 class FunctionGraphBuilder;
+template <typename NodeT>
+class SubgraphContext;
 
 // `GraphNode` is returned by `Graph<...>::AddNode<...>()` function.
 //
