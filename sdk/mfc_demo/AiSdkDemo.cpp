@@ -21,6 +21,9 @@
 #include <string>
 #include <vector>
 
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -45,6 +48,9 @@ const UINT kResultEditId = 1009;
 const UINT kStatusStaticId = 1010;
 const UINT kVisionComboId = 1011;
 const UINT kGpuCheckId = 1012;
+const UINT kOpenCameraId = 1013;
+
+const UINT_PTR kCameraTimerId = 1;
 
 const wchar_t kModelDirDefault[] = L"models";
 
@@ -186,6 +192,7 @@ class CMainFrame : public CFrameWnd {
  public:
   CMainFrame();
   void RunSelfTest(const CString& out_report_path);
+  void RunCameraSelfTest(const CString& out_report_path);
 
  protected:
   afx_msg int OnCreate(LPCREATESTRUCT lpCreateStruct);
@@ -193,6 +200,8 @@ class CMainFrame : public CFrameWnd {
   afx_msg void OnPaint();
   afx_msg void OnDestroy();
   afx_msg void OnOpenImage();
+  afx_msg void OnOpenCamera();
+  afx_msg void OnTimer(UINT_PTR nIDEvent);
   afx_msg void OnRunVision();
   afx_msg void OnSaveResult();
   afx_msg void OnOpenWav();
@@ -207,6 +216,10 @@ class CMainFrame : public CFrameWnd {
   void AppendResult(const CString& text);
   void ClearResult();
   void LoadImageFile(const CString& path);
+  void StopCamera();
+  void ProcessCameraFrame();
+  aisdk::Status RunVisionModule(int module, CString* report,
+                                std::vector<uint8_t>* drawn);
   void ApplyDelegate(aisdk::ModuleOptions* opts) const;
   void OnToggleGpu();
   void SetPreview(std::vector<uint8_t>&& rgb, int w, int h);
@@ -231,6 +244,7 @@ class CMainFrame : public CFrameWnd {
 
   // Controls.
   CButton btn_open_image_;
+  CButton btn_open_camera_;
   CComboBox combo_vision_;
   CButton check_gpu_;
   CButton btn_run_vision_;
@@ -256,6 +270,11 @@ class CMainFrame : public CFrameWnd {
   CString wav_name_;
   aisdk::AudioClip wav_clip_;
 
+  // Live camera (OpenCV VideoCapture, DirectShow).
+  std::unique_ptr<cv::VideoCapture> cam_;
+  bool camera_running_ = false;
+  CString last_camera_report_;
+
   CString models_dir_;
   CString exe_dir_;
 };
@@ -266,6 +285,8 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
   ON_WM_PAINT()
   ON_WM_DESTROY()
   ON_BN_CLICKED(kOpenImageId, &CMainFrame::OnOpenImage)
+  ON_BN_CLICKED(kOpenCameraId, &CMainFrame::OnOpenCamera)
+  ON_WM_TIMER()
   ON_BN_CLICKED(kRunVisionId, &CMainFrame::OnRunVision)
   ON_BN_CLICKED(kSaveResultId, &CMainFrame::OnSaveResult)
   ON_BN_CLICKED(kOpenWavId, &CMainFrame::OnOpenWav)
@@ -284,6 +305,8 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   const DWORD btn_style = WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON;
   btn_open_image_.Create(L"Open Image...", btn_style, CRect(0, 0, 0, 0), this,
                          kOpenImageId);
+  btn_open_camera_.Create(L"Open Camera", btn_style, CRect(0, 0, 0, 0), this,
+                          kOpenCameraId);
   combo_vision_.Create(WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
                        CRect(0, 0, 0, 0), this, kVisionComboId);
   check_gpu_.Create(L"GPU", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
@@ -317,6 +340,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   CFont* font = CFont::FromHandle(
       reinterpret_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT)));
   btn_open_image_.SetFont(font);
+  btn_open_camera_.SetFont(font);
   combo_vision_.SetFont(font);
   check_gpu_.SetFont(font);
   btn_run_vision_.SetFont(font);
@@ -384,6 +408,8 @@ void CMainFrame::LayoutControls(int cx, int cy) {
   const int kRowH = 26;
   int x = 10;
   btn_open_image_.MoveWindow(x, kTop, 96, kRowH);
+  x += 104;
+  btn_open_camera_.MoveWindow(x, kTop, 96, kRowH);
   x += 104;
   combo_vision_.MoveWindow(x, kTop, 190, 240);
   x += 198;
@@ -484,6 +510,7 @@ void CMainFrame::OnPaint() {
 }
 
 void CMainFrame::OnDestroy() {
+  StopCamera();
   auto close = [](auto& ptr) {
     if (ptr) {
       ptr->Close();
@@ -559,6 +586,7 @@ CString CMainFrame::ModelPath(const wchar_t* name) {
 }
 
 void CMainFrame::OnOpenImage() {
+  if (camera_running_) StopCamera();
   CFileDialog dlg(TRUE, nullptr, nullptr, OFN_FILEMUSTEXIST | OFN_HIDEREADONLY,
                   L"Images (*.jpg;*.jpeg;*.png;*.bmp)|*.jpg;*.jpeg;*.png;*.bmp|All Files (*.*)|*.*||",
                   this);
@@ -566,6 +594,121 @@ void CMainFrame::OnOpenImage() {
     LoadImageFile(dlg.GetPathName());
     ClearResult();
   }
+}
+
+void CMainFrame::OnOpenCamera() {
+  if (camera_running_) {
+    StopCamera();
+    return;
+  }
+  if (models_dir_.IsEmpty()) {
+    AfxMessageBox(L"Models directory not found. Pass --models=<dir>.",
+                  MB_ICONERROR);
+    return;
+  }
+  auto cap = std::make_unique<cv::VideoCapture>();
+  // DirectShow first (reliable on Windows), then fall back to other backends.
+  bool opened = cap->open(0, cv::CAP_DSHOW);
+  if (!opened) opened = cap->open(0, cv::CAP_MSMF);
+  if (!opened) opened = cap->open(0);
+  if (!opened) {
+    AfxMessageBox(L"Failed to open the camera (index 0). Check that the "
+                  L"camera is connected and not used by another app.",
+                  MB_ICONERROR);
+    return;
+  }
+  cap->set(cv::CAP_PROP_FRAME_WIDTH, 640);
+  cap->set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+  cam_ = std::move(cap);
+  camera_running_ = true;
+  last_camera_report_.Empty();
+  btn_open_camera_.SetWindowTextW(L"Stop Camera");
+  ClearResult();
+  SetStatus(L"Camera: starting...");
+  SetTimer(kCameraTimerId, 50, nullptr);
+}
+
+void CMainFrame::StopCamera() {
+  if (camera_running_) {
+    KillTimer(kCameraTimerId);
+    camera_running_ = false;
+  }
+  if (cam_) {
+    if (cam_->isOpened()) cam_->release();
+    cam_.reset();
+  }
+  if (::IsWindow(btn_open_camera_.m_hWnd)) {
+    btn_open_camera_.SetWindowTextW(L"Open Camera");
+  }
+  SetStatus(L"Camera stopped");
+}
+
+void CMainFrame::OnTimer(UINT_PTR nIDEvent) {
+  if (nIDEvent == kCameraTimerId) {
+    ProcessCameraFrame();
+    return;
+  }
+  CFrameWnd::OnTimer(nIDEvent);
+}
+
+void CMainFrame::ProcessCameraFrame() {
+  if (!camera_running_ || !cam_ || !cam_->isOpened()) return;
+  cv::Mat frame;
+  if (!cam_->read(frame) || frame.empty()) {
+    SetStatus(L"Camera: failed to read a frame");
+    return;
+  }
+  cv::Mat rgb;
+  if (frame.channels() == 4) {
+    cv::cvtColor(frame, rgb, cv::COLOR_BGRA2RGB);
+  } else if (frame.channels() == 1) {
+    cv::cvtColor(frame, rgb, cv::COLOR_GRAY2RGB);
+  } else {
+    cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
+  }
+  if (rgb.depth() != CV_8U) rgb.convertTo(rgb, CV_8U);
+  if (!rgb.isContinuous()) rgb = rgb.clone();
+  img_w_ = rgb.cols;
+  img_h_ = rgb.rows;
+  const size_t bytes =
+      static_cast<size_t>(rgb.cols) * static_cast<size_t>(rgb.rows) * 3;
+  img_rgb_.assign(rgb.data, rgb.data + bytes);
+
+  const int module = combo_vision_.GetCurSel();
+  CString report;
+  std::vector<uint8_t> drawn;
+  aisdk::Status st = aisdk::Status::Error(3, "no vision module selected");
+  CString item;
+  if (module >= 0) {
+    combo_vision_.GetLBText(module, item);
+    st = RunVisionModule(module, &report, &drawn);
+  }
+
+  prev_w_ = img_w_;
+  prev_h_ = img_h_;
+  if (st.ok() && !drawn.empty()) {
+    prev_rgb_ = std::move(drawn);
+  } else {
+    prev_rgb_ = img_rgb_;
+  }
+  InvalidateRect(preview_rect_, FALSE);
+
+  CString text;
+  if (st.ok()) {
+    text = L"=== " + item + L" ===\r\n" + report;
+  } else {
+    text = L"=== " + item + L" ===\r\nFAILED: code=" + Fmt(L"%d ", st.code) +
+           CString(st.message.c_str());
+  }
+  // Only touch the edit control when the text changes, to avoid flicker at
+  // camera frame rate.
+  if (text != last_camera_report_) {
+    edit_result_.SetWindowTextW(text);
+    edit_result_.LineScroll(edit_result_.GetLineCount());
+    last_camera_report_ = text;
+  }
+  SetStatus(Fmt(L"Camera %dx%d | %s%s", img_w_, img_h_, item.GetString(),
+                st.ok() ? L"" : L" (error)"));
 }
 
 void CMainFrame::OnSaveResult() {
@@ -618,16 +761,13 @@ void CMainFrame::OnToggleGpu() {
   img_seg_.reset();
 }
 
-void CMainFrame::OnRunVision() {
+aisdk::Status CMainFrame::RunVisionModule(int module, CString* out_report,
+                                          std::vector<uint8_t>* out_drawn) {
   if (img_rgb_.empty()) {
-    AfxMessageBox(L"Open an image first.", MB_ICONINFORMATION);
-    return;
+    return aisdk::Status::Error(3, "no image: open an image or camera first");
   }
-  const int module = combo_vision_.GetCurSel();
-  if (module < 0) return;
-  if (models_dir_.IsEmpty()) {
-    AfxMessageBox(L"Models directory not found. Pass --models=<dir>.", MB_ICONERROR);
-    return;
+  if (module < 0) {
+    return aisdk::Status::Error(3, "no vision module selected");
   }
 
   aisdk::Image img;
@@ -948,6 +1088,30 @@ void CMainFrame::OnRunVision() {
       st = aisdk::Status::Error(3, "unknown module");
   }
 
+
+  if (st.ok()) {
+    if (out_report) *out_report = report;
+    if (out_drawn) *out_drawn = std::move(drawn);
+  }
+  return st;
+}
+
+void CMainFrame::OnRunVision() {
+  if (img_rgb_.empty()) {
+    AfxMessageBox(L"Open an image first.", MB_ICONINFORMATION);
+    return;
+  }
+  const int module = combo_vision_.GetCurSel();
+  if (module < 0) return;
+  if (models_dir_.IsEmpty()) {
+    AfxMessageBox(L"Models directory not found. Pass --models=<dir>.", MB_ICONERROR);
+    return;
+  }
+
+  CString report;
+  std::vector<uint8_t> drawn;
+  aisdk::Status st = RunVisionModule(module, &report, &drawn);
+
   CString item;
   combo_vision_.GetLBText(module, item);
   if (!st.ok()) {
@@ -959,6 +1123,7 @@ void CMainFrame::OnRunVision() {
   if (!drawn.empty()) SetPreview(std::move(drawn), img_w_, img_h_);
   SetStatus(L"Done: " + item);
 }
+
 
 void CMainFrame::RunSelfTest(const CString& out_report_path) {
   FILE* report = _wfopen(out_report_path, L"w, ccs=UTF-8");
@@ -1076,6 +1241,59 @@ void CMainFrame::RunSelfTest(const CString& out_report_path) {
   }
   write(L"SELFTEST DONE\r\n");
   if (report) fclose(report);
+}
+
+void CMainFrame::RunCameraSelfTest(const CString& out_report_path) {
+  FILE* report = _wfopen(out_report_path, L"w, ccs=UTF-8");
+  auto write = [&](const CString& line) {
+    if (report) fputws(line, report);
+  };
+  auto finish = [&]() {
+    if (report) fclose(report);
+    report = nullptr;
+    PostMessage(WM_CLOSE);
+  };
+  if (models_dir_.IsEmpty()) {
+    write(L"CAMTEST FAILED: models dir not found\r\n");
+    finish();
+    return;
+  }
+  OnOpenCamera();
+  if (!camera_running_) {
+    write(L"CAMTEST FAILED: camera did not start\r\n");
+    finish();
+    return;
+  }
+  write(L"CAMTEST camera opened\r\n");
+  cv::Mat frame;
+  for (int i = 0; i < 10; ++i) {
+    if (cam_->read(frame) && !frame.empty()) break;
+    Sleep(50);
+  }
+  if (frame.empty()) {
+    write(L"CAMTEST FAILED: no frame read\r\n");
+    StopCamera();
+    finish();
+    return;
+  }
+  cv::Mat rgb;
+  cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
+  if (!rgb.isContinuous()) rgb = rgb.clone();
+  img_w_ = rgb.cols;
+  img_h_ = rgb.rows;
+  img_rgb_.assign(rgb.data,
+                  rgb.data + static_cast<size_t>(rgb.cols) * rgb.rows * 3);
+  write(Fmt(L"CAMTEST frame %dx%d\r\n", img_w_, img_h_));
+
+  combo_vision_.SetCurSel(0);  // Face Detector
+  CString rep;
+  std::vector<uint8_t> drawn;
+  auto st = RunVisionModule(0, &rep, &drawn);
+  write(Fmt(L"CAMTEST FaceDetector: %s drawn=%zu\r\n",
+            st.ok() ? L"OK" : L"FAIL", drawn.size()));
+  write(L"CAMTEST DONE\r\n");
+  StopCamera();
+  finish();
 }
 
 void CMainFrame::OnRunAudio() {
@@ -1245,6 +1463,18 @@ class CAiSdkDemoApp : public CWinApp {
         if (sp > 0) rest = rest.Left(sp);
       }
       frame->RunSelfTest(rest);
+    }
+    int ctpos = cmd.Find(L"--camtest=");
+    if (ctpos >= 0) {
+      CString rest = cmd.Mid(ctpos + 10);
+      if (!rest.IsEmpty() && rest[0] == L'"') {
+        int end = rest.Find(L'"', 1);
+        if (end > 0) rest = rest.Mid(1, end - 1);
+      } else {
+        int sp = rest.Find(L' ');
+        if (sp > 0) rest = rest.Left(sp);
+      }
+      frame->RunCameraSelfTest(rest);
     }
     return TRUE;
   }
