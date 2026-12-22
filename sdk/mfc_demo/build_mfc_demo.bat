@@ -1,5 +1,6 @@
 @echo off
-rem Builds the AI SDK MFC demo (AiSdkDemo.exe).
+rem Builds the AI SDK MFC demo into <sdkroot>\bin\AiSdkDemo.exe
+rem (next to the SDK DLLs, so no PATH setup is needed to run it).
 rem
 rem Toolchain: VS2022 cl.exe (E:\VS2022BT) + VS2019 ATL/MFC headers and import
 rem libraries (the VS2022 Build Tools install here does not include ATL/MFC).
@@ -40,12 +41,15 @@ if not exist "%SDKROOT%\lib\aisdk_vision.lib" (
 call "%VS2022%\VC\Auxiliary\Build\vcvars64.bat" >nul
 set "LIB=%VS2019_ATLMFC%\lib\x64;%LIB%"
 
+if not exist "%SDKROOT%\bin" mkdir "%SDKROOT%\bin"
+if not exist obj mkdir obj
 cl /nologo /std:c++17 /EHsc /MD /O2 /W3 /utf-8 ^
   /DUNICODE /D_UNICODE /D_AFXDLL /D_WIN32_WINNT=0x0A00 ^
   /I"%VS2019_ATLMFC%\include" ^
   /I"%SDKROOT%\include" ^
   AiSdkDemo.cpp ^
-  /Fe:AiSdkDemo.exe /link ^
+  /Fo:obj\AiSdkDemo.obj ^
+  /Fe:"%SDKROOT%\bin\AiSdkDemo.exe" /link ^
   /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup ^
   "%SDKROOT%\lib\aisdk_vision.lib" ^
   "%SDKROOT%\lib\aisdk_audio.lib" ^
@@ -55,5 +59,5 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-echo BUILD OK: %CD%\AiSdkDemo.exe
+echo BUILD OK: %SDKROOT%\bin\AiSdkDemo.exe
 endlocal
