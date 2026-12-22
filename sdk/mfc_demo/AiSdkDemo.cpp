@@ -221,6 +221,7 @@ class CMainFrame : public CFrameWnd {
   afx_msg int OnCreate(LPCREATESTRUCT lpCreateStruct);
   afx_msg void OnSize(UINT nType, int cx, int cy);
   afx_msg void OnPaint();
+  afx_msg BOOL OnEraseBkgnd(CDC* pDC);
   afx_msg void OnDestroy();
   afx_msg void OnOpenImage();
   afx_msg void OnOpenCamera();
@@ -259,6 +260,7 @@ class CMainFrame : public CFrameWnd {
   void ApplyDelegate(aisdk::ModuleOptions* opts) const;
   void OnToggleGpu();
   void SetPreview(std::vector<uint8_t>&& rgb, int w, int h);
+  void RenderPreview(HDC dc, const CRect& rc);
   CString ModelPath(const wchar_t* name);
 
   // Vision module cache (lazily created).
@@ -295,6 +297,15 @@ class CMainFrame : public CFrameWnd {
 
   CRect preview_rect_;
 
+  // Cached top-down 24-bit DIB of the preview image (rebuilt only when a new
+  // frame arrives) and an offscreen memory DC for double-buffered painting.
+  std::vector<uint8_t> prev_dib_;
+  int prev_dib_w_ = 0;
+  int prev_dib_h_ = 0;
+  CDC mem_dc_;
+  CBitmap mem_bmp_;
+  bool mem_dc_ready_ = false;
+
   // Source image (RGB) and displayed preview image (RGB).
   std::vector<uint8_t> img_rgb_;
   int img_w_ = 0;
@@ -324,6 +335,7 @@ class CMainFrame : public CFrameWnd {
   std::atomic<int> live_ok_{0};
   CString last_live_error_;
   CString last_camera_report_;
+  CString last_camera_status_;
 
   CString models_dir_;
   CString exe_dir_;
@@ -333,6 +345,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
   ON_WM_CREATE()
   ON_WM_SIZE()
   ON_WM_PAINT()
+  ON_WM_ERASEBKGND()
   ON_WM_DESTROY()
   ON_BN_CLICKED(kOpenImageId, &CMainFrame::OnOpenImage)
   ON_BN_CLICKED(kOpenCameraId, &CMainFrame::OnOpenCamera)
@@ -702,29 +715,38 @@ void CMainFrame::OnSize(UINT nType, int cx, int cy) {
   CFrameWnd::OnSize(nType, cx, cy);
   if (::IsWindow(m_hWnd) && cx > 0 && cy > 0) {
     LayoutControls(cx, cy);
-    InvalidateRect(preview_rect_, FALSE);
+    if (mem_dc_ready_) {
+      mem_dc_.DeleteDC();
+      mem_bmp_.DeleteObject();
+      mem_dc_ready_ = false;
+    }
+    Invalidate(FALSE);
   }
 }
 
-void CMainFrame::OnPaint() {
-  CPaintDC dc(this);
-  CRect rc = preview_rect_;
+BOOL CMainFrame::OnEraseBkgnd(CDC* /*pDC*/) {
+  // The preview area is painted in OnPaint (double-buffered), so skip the
+  // default background erase to avoid flicker.
+  return TRUE;
+}
+
+void CMainFrame::RenderPreview(HDC dc, const CRect& rc) {
   if (rc.Width() <= 0 || rc.Height() <= 0) return;
-  CBrush bg(RGB(40, 40, 40));
-  dc.FillRect(&rc, &bg);
-  if (prev_rgb_.empty() || prev_w_ <= 0 || prev_h_ <= 0) {
-    dc.SetBkMode(TRANSPARENT);
-    dc.SetTextColor(RGB(180, 180, 180));
-    dc.DrawTextW(L"Open an image, pick a module and press Run Vision",
-                 &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  if (prev_dib_.empty() || prev_dib_w_ <= 0 || prev_dib_h_ <= 0) {
+    CBrush bg(RGB(40, 40, 40));
+    ::FillRect(dc, &rc, bg);
+    ::SetBkMode(dc, TRANSPARENT);
+    ::SetTextColor(dc, RGB(180, 180, 180));
+    RECT r = rc;
+    ::DrawTextW(dc, L"Open an image, pick a module and press Run Vision", -1,
+                &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     return;
   }
-
   // Fit into the preview rect preserving aspect ratio.
   const int avail_w = rc.Width() - 8;
   const int avail_h = rc.Height() - 8;
-  int dw = prev_w_;
-  int dh = prev_h_;
+  int dw = prev_dib_w_;
+  int dh = prev_dib_h_;
   if (dw > avail_w) {
     dh = dh * avail_w / dw;
     dw = avail_w;
@@ -738,33 +760,55 @@ void CMainFrame::OnPaint() {
   const int ox = rc.left + (rc.Width() - dw) / 2;
   const int oy = rc.top + (rc.Height() - dh) / 2;
 
-  // Build a top-down 24-bit DIB buffer (rows padded to 4 bytes).
-  const int stride = ((prev_w_ * 3 + 3) / 4) * 4;
-  std::vector<uint8_t> dib(static_cast<size_t>(stride) * prev_h_);
-  for (int y = 0; y < prev_h_; ++y) {
-    const uint8_t* src = prev_rgb_.data() + static_cast<size_t>(y) * prev_w_ * 3;
-    uint8_t* dst = dib.data() + static_cast<size_t>(y) * stride;
-    for (int x = 0; x < prev_w_; ++x) {
-      dst[x * 3 + 0] = src[x * 3 + 2];
-      dst[x * 3 + 1] = src[x * 3 + 1];
-      dst[x * 3 + 2] = src[x * 3 + 0];
-    }
-  }
+  // Fill the letterbox area, then blit the image.
+  CBrush bg(RGB(40, 40, 40));
+  ::FillRect(dc, &rc, bg);
+
   BITMAPINFO bmi;
   memset(&bmi, 0, sizeof(bmi));
   bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-  bmi.bmiHeader.biWidth = prev_w_;
-  bmi.bmiHeader.biHeight = -prev_h_;  // top-down
+  bmi.bmiHeader.biWidth = prev_dib_w_;
+  bmi.bmiHeader.biHeight = -prev_dib_h_;  // top-down
   bmi.bmiHeader.biPlanes = 1;
   bmi.bmiHeader.biBitCount = 24;
   bmi.bmiHeader.biCompression = BI_RGB;
-  ::SetStretchBltMode(dc.GetSafeHdc(), HALFTONE);
-  ::StretchDIBits(dc.GetSafeHdc(), ox, oy, dw, dh, 0, 0, prev_w_, prev_h_,
-                  dib.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+  ::SetStretchBltMode(dc, HALFTONE);
+  ::SetBrushOrgEx(dc, 0, 0, nullptr);
+  ::StretchDIBits(dc, ox, oy, dw, dh, 0, 0, prev_dib_w_, prev_dib_h_,
+                  prev_dib_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+}
+
+void CMainFrame::OnPaint() {
+  CPaintDC pdc(this);
+  // WM_ERASEBKGND is suppressed for flicker-free preview updates, so paint
+  // the rest of the client area here (child controls paint on top afterwards).
+  CRect client;
+  GetClientRect(&client);
+  pdc.FillSolidRect(&client, ::GetSysColor(COLOR_BTNFACE));
+
+  CRect rc = preview_rect_;
+  if (rc.Width() <= 0 || rc.Height() <= 0) return;
+
+  // Double buffering: compose the whole preview in an offscreen bitmap and
+  // blit it in one operation, so the window never shows a half-painted frame.
+  if (!mem_dc_ready_) {
+    mem_dc_.CreateCompatibleDC(&pdc);
+    mem_bmp_.CreateCompatibleBitmap(&pdc, rc.Width(), rc.Height());
+    mem_dc_.SelectObject(&mem_bmp_);
+    mem_dc_ready_ = true;
+  }
+  CRect local_rc(0, 0, rc.Width(), rc.Height());
+  RenderPreview(mem_dc_.GetSafeHdc(), local_rc);
+  pdc.BitBlt(rc.left, rc.top, rc.Width(), rc.Height(), &mem_dc_, 0, 0, SRCCOPY);
 }
 
 void CMainFrame::OnDestroy() {
   StopCamera();
+  if (mem_dc_ready_) {
+    mem_dc_.DeleteDC();
+    mem_bmp_.DeleteObject();
+    mem_dc_ready_ = false;
+  }
   MSG msg;
   while (PeekMessage(&msg, m_hWnd, kLiveResultMsg, kLiveResultMsg,
                      PM_REMOVE)) {
@@ -812,8 +856,27 @@ void CMainFrame::SetPreview(std::vector<uint8_t>&& rgb, int w, int h) {
   prev_rgb_ = std::move(rgb);
   prev_w_ = w;
   prev_h_ = h;
+  if (prev_w_ > 0 && prev_h_ > 0 && !prev_rgb_.empty()) {
+    const int stride = ((prev_w_ * 3 + 3) / 4) * 4;
+    prev_dib_.resize(static_cast<size_t>(stride) * prev_h_);
+    for (int y = 0; y < prev_h_; ++y) {
+      const uint8_t* src =
+          prev_rgb_.data() + static_cast<size_t>(y) * prev_w_ * 3;
+      uint8_t* dst = prev_dib_.data() + static_cast<size_t>(y) * stride;
+      for (int x = 0; x < prev_w_; ++x) {
+        dst[x * 3 + 0] = src[x * 3 + 2];
+        dst[x * 3 + 1] = src[x * 3 + 1];
+        dst[x * 3 + 2] = src[x * 3 + 0];
+      }
+    }
+    prev_dib_w_ = prev_w_;
+    prev_dib_h_ = prev_h_;
+  } else {
+    prev_dib_.clear();
+    prev_dib_w_ = 0;
+    prev_dib_h_ = 0;
+  }
   InvalidateRect(preview_rect_, FALSE);
-  UpdateWindow();
 }
 
 void CMainFrame::ApplyDelegate(aisdk::ModuleOptions* opts) const {
@@ -921,6 +984,7 @@ bool CMainFrame::StartCamera() {
   live_received_.store(0);
   live_ok_.store(0);
   last_camera_report_.Empty();
+  last_camera_status_.Empty();
   camera_running_ = true;
   cam_thread_stop_.store(false);
   cam_thread_ = std::thread(&CMainFrame::CameraThreadMain, this);
@@ -1292,10 +1356,7 @@ LRESULT CMainFrame::OnLiveResult(WPARAM wParam, LPARAM /*lParam*/) {
   if (out->timestamp_ms < live_last_displayed_ts_) return 0;
   live_last_displayed_ts_ = out->timestamp_ms;
   if (!out->drawn.empty() && out->width > 0 && out->height > 0) {
-    prev_rgb_ = std::move(out->drawn);
-    prev_w_ = out->width;
-    prev_h_ = out->height;
-    InvalidateRect(preview_rect_, FALSE);
+    SetPreview(std::move(out->drawn), out->width, out->height);
   }
   CString item;
   if (out->module >= 0 && out->module < combo_vision_.GetCount()) {
@@ -1307,8 +1368,12 @@ LRESULT CMainFrame::OnLiveResult(WPARAM wParam, LPARAM /*lParam*/) {
     edit_result_.LineScroll(edit_result_.GetLineCount());
     last_camera_report_ = text;
   }
-  SetStatus(Fmt(L"Camera %dx%d | %s (live)", out->width, out->height,
-                item.GetString()));
+  CString status = Fmt(L"Camera %dx%d | %s (live)", out->width, out->height,
+                       item.GetString());
+  if (status != last_camera_status_) {
+    last_camera_status_ = status;
+    SetStatus(status);
+  }
   return 0;
 }
 
