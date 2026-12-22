@@ -9,6 +9,7 @@
 #define AI_SDK_COMMON_H_
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -153,13 +154,55 @@ struct SegmentationResult {
 // ---------------------------------------------------------------------------
 // Module base + common creation options
 // ---------------------------------------------------------------------------
+// Delegate selection (maps to mediapipe::tasks::core::BaseOptions::Delegate).
+enum class Delegate : int {
+  kCpu = 0,
+  kGpu = 1,  // LiteRT GPU accelerator (WebGPU on Windows).
+};
+
+// Running mode for vision tasks.
+enum class RunningMode : int {
+  kImage = 0,       // Synchronous single-image calls.
+  kVideo = 1,       // Synchronous DetectForVideo(image, timestamp_ms) calls.
+  kLiveStream = 2,  // Asynchronous *Async() calls + result_callback.
+};
+
+// Running mode for audio tasks.
+enum class AudioRunningMode : int {
+  kClips = 0,   // Synchronous Classify() on independent audio clips.
+  kStream = 1,  // Asynchronous ClassifyAsync() + result_callback.
+};
+
 struct ModuleOptions {
-  // Path to the model asset (.task / .tflite).
+  // Path to the model asset (.task / .tflite / .litertlm).
   std::string model_path;
-  // 0 = CPU (the GPU delegate is not built in this CPU-only build).
+  // 0 = CPU, 1 = GPU (LiteRT GPU accelerator; on Windows put the prebuilt
+  // libLiteRtWebGpuAccelerator.dll next to the executable or on PATH).
   int delegate = 0;
   // -1 = choose automatically.
   int cpu_threads = -1;
+  // GPU precision (only used when delegate == 1): 0 = default, 1 = FP16,
+  // 2 = FP32.
+  int gpu_precision = 0;
+};
+
+// Common creation options for vision tasks: adds the running mode.
+struct VisionOptions : ModuleOptions {
+  // kImage: synchronous single-image methods.
+  // kVideo: synchronous *ForVideo(image, timestamp_ms) methods.
+  // kLiveStream: asynchronous *Async(image, timestamp_ms) methods; results are
+  // delivered through the module's result_callback.
+  RunningMode running_mode = RunningMode::kImage;
+};
+
+// Result delivered to LIVE_STREAM / stream callbacks: status is ok when
+// `result` is valid; timestamp_ms matches the input timestamp passed to the
+// corresponding *Async call.
+template <typename T>
+struct StreamResult {
+  Status status;
+  T result;
+  int64_t timestamp_ms = -1;
 };
 
 class IModule {

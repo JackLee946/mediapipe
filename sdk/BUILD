@@ -12,11 +12,13 @@ cc_library(
 
 # AI SDK: unified C++ interface DLLs (Windows).
 #
-#   aisdk_vision.dll - FaceDetector/FaceLandmarker/HandLandmarker/PoseLandmarker/
-#                      HolisticLandmarker/GestureRecognizer/ObjectDetector/
-#                      ImageClassifier/ImageEmbedder/ImageSegmenter
-#   aisdk_audio.dll  - AudioClassifier/AudioEmbedder
-#   aisdk_text.dll   - LanguageDetector/TextClassifier/TextEmbedder
+#   aisdk_vision.dll    - FaceDetector/FaceLandmarker/HandLandmarker/PoseLandmarker/
+#                         HolisticLandmarker/GestureRecognizer/ObjectDetector/
+#                         ImageClassifier/ImageEmbedder/ImageSegmenter
+#   aisdk_audio.dll     - AudioClassifier/AudioEmbedder
+#   aisdk_text.dll      - LanguageDetector/TextClassifier/TextEmbedder/
+#                         TextSummarizer/TextProofreader
+#   aisdk_retrieval.dll - UniversalEmbedder/SemanticRetriever
 #
 # Exported symbols: only symbols marked AISDK_API (dllexport) are exported.
 # The DLLs are self-contained (statically link the MediaPipe Tasks libraries).
@@ -46,6 +48,15 @@ _TEXT_DEPS = [
     "//mediapipe/tasks/cc/text/language_detector:language_detector",
     "//mediapipe/tasks/cc/text/text_classifier:text_classifier",
     "//mediapipe/tasks/cc/text/text_embedder:text_embedder",
+    "//mediapipe/tasks/cc/text/text_summarizer:text_summarizer",
+    "//mediapipe/tasks/cc/text/text_proofreader:text_proofreader",
+]
+
+_RETRIEVAL_DEPS = [
+    "//mediapipe/tasks/cc/retrieval/universal_embedder:universal_embedder",
+    "//mediapipe/tasks/cc/retrieval/semantic_retriever:memory_store",
+    "//mediapipe/tasks/cc/retrieval/semantic_retriever:semantic_retriever",
+    "//mediapipe/tasks/cc/retrieval/semantic_retriever:text_chunker",
 ]
 
 _COMMON_DEPS = [
@@ -100,4 +111,35 @@ cc_binary(
     includes = ["include"],
     linkshared = True,
     deps = _COMMON_DEPS + _TEXT_DEPS + [":ai_sdk_headers"],
+)
+
+cc_binary(
+    name = "aisdk_retrieval.dll",
+    srcs = [
+        "src/in_memory_store.h",
+        "src/sdk_internal.h",
+        "src/retrieval.cc",
+    ],
+    defines = ["AISDK_BUILDING_DLL"],
+    includes = ["include"],
+    linkshared = True,
+    deps = _COMMON_DEPS + _RETRIEVAL_DEPS + [
+        ":ai_sdk_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
+# Manual verification harness for the C++ prompt template fallback in
+# litert_lm (prompt_template_noop.cc). Usage:
+#   tpl_test.exe <template.jinja> <generic|plain>
+cc_binary(
+    name = "tpl_test.exe",
+    srcs = ["tools/tpl_test.cc"],
+    includes = ["include"],
+    deps = [
+        ":ai_sdk_headers",
+        "@litert_lm//runtime/components:prompt_template",
+        "@com_google_absl//absl/time",
+        "@com_github_nlohmann_json//:json",
+    ],
 )

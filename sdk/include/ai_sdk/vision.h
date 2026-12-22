@@ -4,8 +4,12 @@
 //          HolisticLandmarker, GestureRecognizer, ObjectDetector,
 //          ImageClassifier, ImageEmbedder, ImageSegmenter.
 //
-// All vision modules run in IMAGE mode (single image per call) through this
-// interface.
+// Running modes (see aisdk::RunningMode / VisionOptions):
+//   * kImage      - synchronous single-image call (Detect/Classify/Embed/...).
+//   * kVideo      - synchronous per-frame call (DetectForVideo/...), passing an
+//                   increasing timestamp in milliseconds.
+//   * kLiveStream - asynchronous push (DetectAsync/...), results are delivered
+//                   to the callback supplied in the module's Options.
 #ifndef AI_SDK_VISION_H_
 #define AI_SDK_VISION_H_
 
@@ -17,14 +21,19 @@ namespace vision {
 // ---------------------------------------------------------------------------
 // FaceDetector
 // ---------------------------------------------------------------------------
-struct FaceDetectorOptions : ModuleOptions {
+struct FaceDetectorOptions : VisionOptions {
   float min_detection_confidence = 0.5f;
   float min_suppression_threshold = 0.3f;
+  // LIVE_STREAM mode only: receives one result per DetectAsync() call.
+  std::function<void(const StreamResult<DetectionResult>&)> result_callback;
 };
 
 class IFaceDetector : public IModule {
  public:
   virtual Status Detect(const Image& image, DetectionResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                DetectionResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateFaceDetector(const FaceDetectorOptions& options,
@@ -33,15 +42,6 @@ AISDK_API Status CreateFaceDetector(const FaceDetectorOptions& options,
 // ---------------------------------------------------------------------------
 // FaceLandmarker
 // ---------------------------------------------------------------------------
-struct FaceLandmarkerOptions : ModuleOptions {
-  int num_faces = 1;
-  float min_face_detection_confidence = 0.5f;
-  float min_face_presence_confidence = 0.5f;
-  float min_tracking_confidence = 0.5f;
-  bool output_face_blendshapes = false;
-  bool output_facial_transformation_matrixes = false;
-};
-
 struct FaceLandmarkerResult {
   // Normalized landmarks per face (x, y, z in [0,1], typical 468/478 points).
   std::vector<LandmarkList> face_landmarks;
@@ -53,9 +53,23 @@ struct FaceLandmarkerResult {
   std::vector<std::vector<float>> facial_transformation_matrixes;
 };
 
+struct FaceLandmarkerOptions : VisionOptions {
+  int num_faces = 1;
+  float min_face_detection_confidence = 0.5f;
+  float min_face_presence_confidence = 0.5f;
+  float min_tracking_confidence = 0.5f;
+  bool output_face_blendshapes = false;
+  bool output_facial_transformation_matrixes = false;
+  std::function<void(const StreamResult<FaceLandmarkerResult>&)>
+      result_callback;
+};
+
 class IFaceLandmarker : public IModule {
  public:
   virtual Status Detect(const Image& image, FaceLandmarkerResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                FaceLandmarkerResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateFaceLandmarker(const FaceLandmarkerOptions& options,
@@ -64,13 +78,6 @@ AISDK_API Status CreateFaceLandmarker(const FaceLandmarkerOptions& options,
 // ---------------------------------------------------------------------------
 // HandLandmarker
 // ---------------------------------------------------------------------------
-struct HandLandmarkerOptions : ModuleOptions {
-  int num_hands = 1;
-  float min_hand_detection_confidence = 0.5f;
-  float min_hand_presence_confidence = 0.5f;
-  float min_tracking_confidence = 0.5f;
-};
-
 struct HandLandmarkerResult {
   // Per-hand handedness categories (e.g. "Left"/"Right").
   std::vector<std::vector<Category>> handedness;
@@ -80,9 +87,21 @@ struct HandLandmarkerResult {
   std::vector<LandmarkList> hand_world_landmarks;
 };
 
+struct HandLandmarkerOptions : VisionOptions {
+  int num_hands = 1;
+  float min_hand_detection_confidence = 0.5f;
+  float min_hand_presence_confidence = 0.5f;
+  float min_tracking_confidence = 0.5f;
+  std::function<void(const StreamResult<HandLandmarkerResult>&)>
+      result_callback;
+};
+
 class IHandLandmarker : public IModule {
  public:
   virtual Status Detect(const Image& image, HandLandmarkerResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                HandLandmarkerResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateHandLandmarker(const HandLandmarkerOptions& options,
@@ -91,14 +110,6 @@ AISDK_API Status CreateHandLandmarker(const HandLandmarkerOptions& options,
 // ---------------------------------------------------------------------------
 // PoseLandmarker
 // ---------------------------------------------------------------------------
-struct PoseLandmarkerOptions : ModuleOptions {
-  int num_poses = 1;
-  float min_pose_detection_confidence = 0.5f;
-  float min_pose_presence_confidence = 0.5f;
-  float min_tracking_confidence = 0.5f;
-  bool output_segmentation_masks = false;
-};
-
 struct PoseLandmarkerResult {
   std::vector<LandmarkList> pose_landmarks;
   std::vector<LandmarkList> pose_world_landmarks;
@@ -109,9 +120,22 @@ struct PoseLandmarkerResult {
   int mask_height = 0;
 };
 
+struct PoseLandmarkerOptions : VisionOptions {
+  int num_poses = 1;
+  float min_pose_detection_confidence = 0.5f;
+  float min_pose_presence_confidence = 0.5f;
+  float min_tracking_confidence = 0.5f;
+  bool output_segmentation_masks = false;
+  std::function<void(const StreamResult<PoseLandmarkerResult>&)>
+      result_callback;
+};
+
 class IPoseLandmarker : public IModule {
  public:
   virtual Status Detect(const Image& image, PoseLandmarkerResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                PoseLandmarkerResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreatePoseLandmarker(const PoseLandmarkerOptions& options,
@@ -120,18 +144,6 @@ AISDK_API Status CreatePoseLandmarker(const PoseLandmarkerOptions& options,
 // ---------------------------------------------------------------------------
 // HolisticLandmarker (face + pose + both hands)
 // ---------------------------------------------------------------------------
-struct HolisticLandmarkerOptions : ModuleOptions {
-  float min_face_detection_confidence = 0.5f;
-  float min_face_suppression_threshold = 0.3f;
-  float min_face_presence_confidence = 0.5f;
-  float min_hand_landmarks_confidence = 0.5f;
-  float min_pose_detection_confidence = 0.5f;
-  float min_pose_suppression_threshold = 0.3f;
-  float min_pose_presence_confidence = 0.5f;
-  bool output_face_blendshapes = false;
-  bool output_pose_segmentation_masks = false;
-};
-
 struct HolisticLandmarkerResult {
   LandmarkList face_landmarks;
   std::vector<Category> face_blendshapes;
@@ -146,10 +158,27 @@ struct HolisticLandmarkerResult {
   int mask_height = 0;
 };
 
+struct HolisticLandmarkerOptions : VisionOptions {
+  float min_face_detection_confidence = 0.5f;
+  float min_face_suppression_threshold = 0.3f;
+  float min_face_presence_confidence = 0.5f;
+  float min_hand_landmarks_confidence = 0.5f;
+  float min_pose_detection_confidence = 0.5f;
+  float min_pose_suppression_threshold = 0.3f;
+  float min_pose_presence_confidence = 0.5f;
+  bool output_face_blendshapes = false;
+  bool output_pose_segmentation_masks = false;
+  std::function<void(const StreamResult<HolisticLandmarkerResult>&)>
+      result_callback;
+};
+
 class IHolisticLandmarker : public IModule {
  public:
   virtual Status Detect(const Image& image,
                         HolisticLandmarkerResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                HolisticLandmarkerResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateHolisticLandmarker(
@@ -159,13 +188,6 @@ AISDK_API Status CreateHolisticLandmarker(
 // ---------------------------------------------------------------------------
 // GestureRecognizer
 // ---------------------------------------------------------------------------
-struct GestureRecognizerOptions : ModuleOptions {
-  int num_hands = 1;
-  float min_hand_detection_confidence = 0.5f;
-  float min_hand_presence_confidence = 0.5f;
-  float min_tracking_confidence = 0.5f;
-};
-
 struct GestureRecognizerResult {
   // Per-hand gesture categories (e.g. "Victory", "Thumb_Up").
   std::vector<std::vector<Category>> gestures;
@@ -174,10 +196,22 @@ struct GestureRecognizerResult {
   std::vector<LandmarkList> hand_world_landmarks;
 };
 
+struct GestureRecognizerOptions : VisionOptions {
+  int num_hands = 1;
+  float min_hand_detection_confidence = 0.5f;
+  float min_hand_presence_confidence = 0.5f;
+  float min_tracking_confidence = 0.5f;
+  std::function<void(const StreamResult<GestureRecognizerResult>&)>
+      result_callback;
+};
+
 class IGestureRecognizer : public IModule {
  public:
   virtual Status Recognize(const Image& image,
                            GestureRecognizerResult* result) = 0;
+  virtual Status RecognizeForVideo(const Image& image, int64_t timestamp_ms,
+                                   GestureRecognizerResult* result) = 0;
+  virtual Status RecognizeAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateGestureRecognizer(
@@ -187,18 +221,22 @@ AISDK_API Status CreateGestureRecognizer(
 // ---------------------------------------------------------------------------
 // ObjectDetector
 // ---------------------------------------------------------------------------
-struct ObjectDetectorOptions : ModuleOptions {
+struct ObjectDetectorOptions : VisionOptions {
   int max_results = -1;
   float score_threshold = 0.0f;
   float min_suppression_threshold = 0.3f;
   bool multiclass_nms = false;
   std::vector<std::string> category_allowlist;
   std::vector<std::string> category_denylist;
+  std::function<void(const StreamResult<DetectionResult>&)> result_callback;
 };
 
 class IObjectDetector : public IModule {
  public:
   virtual Status Detect(const Image& image, DetectionResult* result) = 0;
+  virtual Status DetectForVideo(const Image& image, int64_t timestamp_ms,
+                                DetectionResult* result) = 0;
+  virtual Status DetectAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateObjectDetector(const ObjectDetectorOptions& options,
@@ -207,17 +245,22 @@ AISDK_API Status CreateObjectDetector(const ObjectDetectorOptions& options,
 // ---------------------------------------------------------------------------
 // ImageClassifier
 // ---------------------------------------------------------------------------
-struct ImageClassifierOptions : ModuleOptions {
+struct ImageClassifierOptions : VisionOptions {
   int max_results = -1;
   float score_threshold = 0.0f;
   std::vector<std::string> category_allowlist;
   std::vector<std::string> category_denylist;
+  std::function<void(const StreamResult<ClassificationResult>&)>
+      result_callback;
 };
 
 class IImageClassifier : public IModule {
  public:
   virtual Status Classify(const Image& image,
                           ClassificationResult* result) = 0;
+  virtual Status ClassifyForVideo(const Image& image, int64_t timestamp_ms,
+                                  ClassificationResult* result) = 0;
+  virtual Status ClassifyAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateImageClassifier(const ImageClassifierOptions& options,
@@ -226,14 +269,18 @@ AISDK_API Status CreateImageClassifier(const ImageClassifierOptions& options,
 // ---------------------------------------------------------------------------
 // ImageEmbedder
 // ---------------------------------------------------------------------------
-struct ImageEmbedderOptions : ModuleOptions {
+struct ImageEmbedderOptions : VisionOptions {
   bool l2_normalize = false;
   bool quantize = false;
+  std::function<void(const StreamResult<EmbeddingResult>&)> result_callback;
 };
 
 class IImageEmbedder : public IModule {
  public:
   virtual Status Embed(const Image& image, EmbeddingResult* result) = 0;
+  virtual Status EmbedForVideo(const Image& image, int64_t timestamp_ms,
+                               EmbeddingResult* result) = 0;
+  virtual Status EmbedAsync(const Image& image, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateImageEmbedder(const ImageEmbedderOptions& options,
@@ -242,14 +289,19 @@ AISDK_API Status CreateImageEmbedder(const ImageEmbedderOptions& options,
 // ---------------------------------------------------------------------------
 // ImageSegmenter
 // ---------------------------------------------------------------------------
-struct ImageSegmenterOptions : ModuleOptions {
+struct ImageSegmenterOptions : VisionOptions {
   bool output_confidence_masks = true;
   bool output_category_mask = true;
+  std::function<void(const StreamResult<SegmentationResult>&)>
+      result_callback;
 };
 
 class IImageSegmenter : public IModule {
  public:
   virtual Status Segment(const Image& image, SegmentationResult* result) = 0;
+  virtual Status SegmentForVideo(const Image& image, int64_t timestamp_ms,
+                                 SegmentationResult* result) = 0;
+  virtual Status SegmentAsync(const Image& image, int64_t timestamp_ms) = 0;
   virtual std::vector<std::string> Labels() = 0;
 };
 

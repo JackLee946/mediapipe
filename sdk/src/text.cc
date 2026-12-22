@@ -10,6 +10,8 @@
 #include "mediapipe/tasks/cc/text/language_detector/language_detector.h"
 #include "mediapipe/tasks/cc/text/text_classifier/text_classifier.h"
 #include "mediapipe/tasks/cc/text/text_embedder/text_embedder.h"
+#include "mediapipe/tasks/cc/text/text_proofreader/text_proofreader.h"
+#include "mediapipe/tasks/cc/text/text_summarizer/text_summarizer.h"
 #include "ai_sdk/common.h"
 #include "ai_sdk/text.h"
 #include "sdk_internal.h"
@@ -117,6 +119,71 @@ class TextEmbedderImpl : public ITextEmbedder {
   std::unique_ptr<mediapipe::tasks::text::text_embedder::TextEmbedder> impl_;
 };
 
+class TextSummarizerImpl : public ITextSummarizer {
+ public:
+  explicit TextSummarizerImpl(std::unique_ptr<
+                              mediapipe::tasks::text::text_summarizer::
+                                  TextSummarizer> impl)
+      : impl_(std::move(impl)) {}
+
+  Status Summarize(const std::string& text, std::string* summary) override {
+    if (!summary) return Status::Error(3, "summary is null");
+    if (!impl_) return Status::Error(9, "TextSummarizer is closed");
+    auto res = impl_->Summarize(absl::string_view(text));
+    if (!res.ok()) return FromAbsl(res.status());
+    *summary = res->summary;
+    return Status::Ok();
+  }
+
+  Status Close() override {
+    if (!impl_) return Status::Ok();
+    Status st = FromAbsl(impl_->Close());
+    impl_.reset();
+    return st;
+  }
+
+ private:
+  std::unique_ptr<mediapipe::tasks::text::text_summarizer::TextSummarizer>
+      impl_;
+};
+
+class TextProofreaderImpl : public ITextProofreader {
+ public:
+  explicit TextProofreaderImpl(std::unique_ptr<
+                               mediapipe::tasks::text::text_proofreader::
+                                   TextProofreader> impl)
+      : impl_(std::move(impl)) {}
+
+  Status Proofread(const std::string& text,
+                   TextProofreaderResult* result) override {
+    if (!result) return Status::Error(3, "result is null");
+    if (!impl_) return Status::Error(9, "TextProofreader is closed");
+    auto res = impl_->Proofread(absl::string_view(text));
+    if (!res.ok()) return FromAbsl(res.status());
+    result->proofread_text = res->proofread_text;
+    result->corrections.clear();
+    result->corrections.reserve(res->corrections.size());
+    for (const auto& c : res->corrections) {
+      TextCorrection dst;
+      dst.type = static_cast<int>(c.type);
+      dst.text = c.text;
+      result->corrections.push_back(std::move(dst));
+    }
+    return Status::Ok();
+  }
+
+  Status Close() override {
+    if (!impl_) return Status::Ok();
+    Status st = FromAbsl(impl_->Close());
+    impl_.reset();
+    return st;
+  }
+
+ private:
+  std::unique_ptr<mediapipe::tasks::text::text_proofreader::TextProofreader>
+      impl_;
+};
+
 }  // namespace
 
 Status CreateLanguageDetector(const LanguageDetectorOptions& options,
@@ -189,6 +256,49 @@ Status CosineSimilarity(const std::vector<float>& a,
     return Status::Error(3, "zero-norm embedding");
   }
   *out_similarity = dot / std::sqrt(na * nb);
+  return Status::Ok();
+}
+
+Status CreateTextSummarizer(const TextSummarizerOptions& options,
+                            std::unique_ptr<ITextSummarizer>* out) {
+  if (!out) return Status::Error(3, "out is null");
+  auto opts = std::make_unique<
+      mediapipe::tasks::text::text_summarizer::TextSummarizerOptions>();
+  opts->base_options = MakeBaseOptions(options);
+  opts->mode = options.mode == kTextSummarizerTldr
+                   ? mediapipe::tasks::text::text_summarizer::
+                         TextSummarizerOptions::Mode::TLDR
+                   : mediapipe::tasks::text::text_summarizer::
+                         TextSummarizerOptions::Mode::KEYPOINTS;
+  opts->max_num_tokens = options.max_num_tokens;
+  opts->cache_dir = options.cache_dir;
+  opts->parallel_file_section_loading =
+      options.parallel_file_section_loading;
+  opts->min_log_severity = options.min_log_severity;
+  auto res =
+      mediapipe::tasks::text::text_summarizer::TextSummarizer::Create(
+          std::move(opts));
+  if (!res.ok()) return FromAbsl(res.status());
+  *out = std::make_unique<TextSummarizerImpl>(std::move(*res));
+  return Status::Ok();
+}
+
+Status CreateTextProofreader(const TextProofreaderOptions& options,
+                             std::unique_ptr<ITextProofreader>* out) {
+  if (!out) return Status::Error(3, "out is null");
+  auto opts = std::make_unique<
+      mediapipe::tasks::text::text_proofreader::TextProofreaderOptions>();
+  opts->base_options = MakeBaseOptions(options);
+  opts->max_num_tokens = options.max_num_tokens;
+  opts->cache_dir = options.cache_dir;
+  opts->parallel_file_section_loading =
+      options.parallel_file_section_loading;
+  opts->min_log_severity = options.min_log_severity;
+  auto res =
+      mediapipe::tasks::text::text_proofreader::TextProofreader::Create(
+          std::move(opts));
+  if (!res.ok()) return FromAbsl(res.status());
+  *out = std::make_unique<TextProofreaderImpl>(std::move(*res));
   return Status::Ok();
 }
 

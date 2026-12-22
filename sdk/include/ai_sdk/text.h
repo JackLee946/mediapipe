@@ -73,6 +73,66 @@ AISDK_API Status CosineSimilarity(const std::vector<float>& a,
                                   const std::vector<float>& b,
                                   double* out_similarity);
 
+// ---------------------------------------------------------------------------
+// TextSummarizer (LiteRT-LM model, e.g. summarization_quant_200m_2modes.litertlm)
+// ---------------------------------------------------------------------------
+enum TextSummarizerMode {
+  kTextSummarizerTldr = 0,       // generate a TLDR summary
+  kTextSummarizerKeypoints = 1,  // generate key points
+};
+
+struct TextSummarizerOptions : ModuleOptions {
+  int mode = kTextSummarizerKeypoints;
+  int max_num_tokens = 0;  // 0 = model default
+  std::string cache_dir;   // empty = model default; ":nocache" disables
+  bool parallel_file_section_loading = true;
+  int min_log_severity = 4;  // 4 = ERROR
+};
+
+class ITextSummarizer : public IModule {
+ public:
+  virtual Status Summarize(const std::string& text,
+                           std::string* summary) = 0;
+};
+
+AISDK_API Status CreateTextSummarizer(const TextSummarizerOptions& options,
+                                      std::unique_ptr<ITextSummarizer>* out);
+
+// ---------------------------------------------------------------------------
+// TextProofreader (LiteRT-LM model, e.g. proofread_quant_200m.litertlm)
+// ---------------------------------------------------------------------------
+struct TextProofreaderOptions : ModuleOptions {
+  int max_num_tokens = 0;  // 0 = model default
+  std::string cache_dir;
+  bool parallel_file_section_loading = true;
+  int min_log_severity = 4;
+};
+
+enum TextCorrectionType {
+  kTextCorrectionSame = 0,
+  kTextCorrectionInsertion = 1,
+  kTextCorrectionDeletion = 2,
+};
+
+struct TextCorrection {
+  int type = kTextCorrectionSame;
+  std::string text;
+};
+
+struct TextProofreaderResult {
+  std::string proofread_text;
+  std::vector<TextCorrection> corrections;
+};
+
+class ITextProofreader : public IModule {
+ public:
+  virtual Status Proofread(const std::string& text,
+                           TextProofreaderResult* result) = 0;
+};
+
+AISDK_API Status CreateTextProofreader(const TextProofreaderOptions& options,
+                                       std::unique_ptr<ITextProofreader>* out);
+
 }  // namespace text
 }  // namespace aisdk
 

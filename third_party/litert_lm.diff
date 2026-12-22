@@ -80,3 +80,2191 @@ diff -ruN a/support/tokenizer/sentencepiece_tokenizer.cc b/support/tokenizer/sen
    if (!status.ok()) {
      return status;
    }
+diff -ruN a/runtime/components/prompt_template_noop.cc b/runtime/components/prompt_template_noop.cc
+--- a/runtime/components/prompt_template_noop.cc	2026-12-22 16:24:32.544836900 +0800
++++ b/runtime/components/prompt_template_noop.cc	2026-12-22 16:34:49.707004500 +0800
+@@ -12,16 +12,2063 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++// Lightweight C++ Jinja2-compatible prompt template renderer used when the
++// Rust minijinja engine is disabled (LITERT_LM_MINIJINJA_TEMPLATE_DISABLED=1).
++//
++// It intentionally implements the subset of Jinja/minijinja used by the
++// LiteRT-LM chat templates and model metadata templates:
++//   - {{ expr }} output, {% ... %} statements, {# ... #} comments
++//   - whitespace control ({%- -%}, {{- -}}), trim_blocks + lstrip_blocks
++//   - if / elif / else / endif, for / else / endfor, set (incl. ns.attr = ...)
++//   - expressions: literals, variables, attributes, subscript/slice, unary,
++//     binary (or/and/not/in/comparisons/~/+-*/%//), conditional (a if c else b),
++//     filters (trim/strip/lstrip/rstrip/replace/length/first/last/join/tojson/
++//     default/split), tests (is string/iterable/none/defined/...)
++//   - functions: raise_exception, namespace, range, length, string, int, bool
++//   - string methods: strip/lstrip/rstrip/upper/lower/replace/startswith/
++//     endswith/split/join/items/keys/values/get/tojson
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <map>
+ #include <memory>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ #include "absl/status/status.h"  // from @com_google_absl
+ #include "absl/status/statusor.h"  // from @com_google_absl
+ #include "absl/strings/string_view.h"  // from @com_google_absl
++#include "absl/time/civil_time.h"  // from @com_google_absl
++#include "absl/time/time.h"  // from @com_google_absl
++#include "nlohmann/json.hpp"  // from @nlohmann_json
+ #include "runtime/components/prompt_template.h"
+ 
+ namespace litert::lm {
++namespace {
++
++using Json = nlohmann::ordered_json;
++
++struct RenderError {
++  std::string message;
++};
++
++[[noreturn]] void Fail(const std::string& message) { throw RenderError{message}; }
++
++std::string ToOutputString(const Json& value) {
++  if (value.is_string()) return value.get<std::string>();
++  if (value.is_null()) return "None";
++  if (value.is_boolean()) return value.get<bool>() ? "True" : "False";
++  if (value.is_number_integer()) {
++    return std::to_string(value.get<long long>());
++  }
++  if (value.is_number_unsigned()) {
++    return std::to_string(value.get<unsigned long long>());
++  }
++  if (value.is_number_float()) {
++    std::ostringstream os;
++    os << value.get<double>();
++    return os.str();
++  }
++  if (value.is_array()) {
++    std::string out = "[";
++    for (size_t i = 0; i < value.size(); ++i) {
++      if (i > 0) out += ", ";
++      const Json& item = value[i];
++      if (item.is_string()) {
++        out += "'" + item.get<std::string>() + "'";
++      } else {
++        out += ToOutputString(item);
++      }
++    }
++    return out + "]";
++  }
++  return value.dump();
++}
++
++bool IsTruthy(const Json& value) {
++  if (value.is_null()) return false;
++  if (value.is_boolean()) return value.get<bool>();
++  if (value.is_number()) return value.get<double>() != 0.0;
++  if (value.is_string()) return !value.get<std::string>().empty();
++  if (value.is_array() || value.is_object()) return !value.empty();
++  return true;
++}
++
++int64_t ToInt(const Json& value) {
++  if (value.is_number_integer()) return value.get<int64_t>();
++  if (value.is_number_unsigned()) return static_cast<int64_t>(value.get<uint64_t>());
++  if (value.is_number_float()) return static_cast<int64_t>(value.get<double>());
++  if (value.is_boolean()) return value.get<bool>() ? 1 : 0;
++  if (value.is_string()) {
++    const std::string s = value.get<std::string>();
++    char* end = nullptr;
++    const long long v = std::strtoll(s.c_str(), &end, 10);
++    if (end != s.c_str()) return v;
++  }
++  Fail("expected an integer");
++}
++
++double ToDouble(const Json& value) {
++  if (value.is_number()) return value.get<double>();
++  if (value.is_boolean()) return value.get<bool>() ? 1.0 : 0.0;
++  if (value.is_string()) {
++    const std::string s = value.get<std::string>();
++    char* end = nullptr;
++    const double v = std::strtod(s.c_str(), &end);
++    if (end != s.c_str()) return v;
++  }
++  Fail("expected a number");
++}
++
++bool IsStringArg(const Json& value) { return value.is_string(); }
++
++// ---------------------------------------------------------------------------
++// Expression AST
++// ---------------------------------------------------------------------------
++
++struct Expr {
++  enum class Kind {
++    kLiteral,
++    kVar,
++    kAttr,
++    kIndex,
++    kSlice,
++    kUnary,
++    kBinary,
++    kConditional,
++    kFilter,
++    kTest,
++    kCall,
++    kMethodCall,
++    kList,
++  };
++  Kind kind = Kind::kLiteral;
++  Json literal;
++  std::string name;  // var/attr/filter/test/function/method name
++  std::string op;    // operator / test negation ("not")
++  std::unique_ptr<Expr> a;
++  std::unique_ptr<Expr> b;
++  std::unique_ptr<Expr> c;
++  std::vector<std::unique_ptr<Expr>> args;
++  std::vector<std::pair<std::string, std::unique_ptr<Expr>>> kwargs;
++};
++
++using ExprPtr = std::unique_ptr<Expr>;
++
++ExprPtr MakeExpr(Expr::Kind kind) {
++  auto e = std::make_unique<Expr>();
++  e->kind = kind;
++  return e;
++}
++
++// ---------------------------------------------------------------------------
++// Expression lexer / parser
++// ---------------------------------------------------------------------------
++
++struct ExprToken {
++  enum class Type { kIdent, kNumber, kString, kOp, kEof };
++  Type type = Type::kEof;
++  std::string text;
++  Json number;
++};
++
++class ExprLexer {
++ public:
++  explicit ExprLexer(std::string_view input) : input_(input) {}
++
++  ExprToken Next() {
++    SkipWhitespace();
++    if (pos_ >= input_.size()) {
++      return ExprToken{ExprToken::Type::kEof, "", Json()};
++    }
++    const char c = input_[pos_];
++    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
++      const size_t start = pos_;
++      while (pos_ < input_.size() &&
++             (std::isalnum(static_cast<unsigned char>(input_[pos_])) ||
++              input_[pos_] == '_')) {
++        ++pos_;
++      }
++      return ExprToken{ExprToken::Type::kIdent,
++                       std::string(input_.substr(start, pos_ - start)), Json()};
++    }
++    if (std::isdigit(static_cast<unsigned char>(c)) ||
++        (c == '.' && pos_ + 1 < input_.size() &&
++         std::isdigit(static_cast<unsigned char>(input_[pos_ + 1])))) {
++      return LexNumber();
++    }
++    if (c == '\'' || c == '"') {
++      return LexString(c);
++    }
++    static const char* kTwoCharOps[] = {"==", "!=", "<=", ">=", "//", "**"};
++    if (pos_ + 1 < input_.size()) {
++      const std::string two(input_.substr(pos_, 2));
++      for (const char* op : kTwoCharOps) {
++        if (two == op) {
++          pos_ += 2;
++          return ExprToken{ExprToken::Type::kOp, two, Json()};
++        }
++      }
++    }
++    ++pos_;
++    return ExprToken{ExprToken::Type::kOp, std::string(1, c), Json()};
++  }
++
++  void PushBack(ExprToken tok) { peeked_ = std::move(tok); }
++
++  ExprToken Peek() {
++    if (!peeked_.has_value()) {
++      peeked_ = Next();
++    }
++    return *peeked_;
++  }
++
++  ExprToken Take() {
++    if (peeked_.has_value()) {
++      ExprToken out = std::move(*peeked_);
++      peeked_.reset();
++      return out;
++    }
++    return Next();
++  }
++
++ private:
++  void SkipWhitespace() {
++    while (pos_ < input_.size() &&
++           std::isspace(static_cast<unsigned char>(input_[pos_]))) {
++      ++pos_;
++    }
++  }
++
++  ExprToken LexNumber() {
++    const size_t start = pos_;
++    bool is_float = false;
++    while (pos_ < input_.size()) {
++      const char ch = input_[pos_];
++      if (std::isdigit(static_cast<unsigned char>(ch)) || ch == '_') {
++        ++pos_;
++        continue;
++      }
++      if (ch == '.' || ch == 'e' || ch == 'E') {
++        is_float = true;
++        ++pos_;
++        continue;
++      }
++      if ((ch == '+' || ch == '-') && pos_ > start &&
++          (input_[pos_ - 1] == 'e' || input_[pos_ - 1] == 'E')) {
++        ++pos_;
++        continue;
++      }
++      break;
++    }
++    std::string text(input_.substr(start, pos_ - start));
++    text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
++    Json num;
++    if (is_float) {
++      num = std::strtod(text.c_str(), nullptr);
++    } else {
++      num = std::strtoll(text.c_str(), nullptr, 10);
++    }
++    return ExprToken{ExprToken::Type::kNumber, text, num};
++  }
++
++  ExprToken LexString(char quote) {
++    ++pos_;
++    std::string out;
++    while (pos_ < input_.size()) {
++      const char c = input_[pos_++];
++      if (c == quote) {
++        return ExprToken{ExprToken::Type::kString, out, Json(out)};
++      }
++      if (c == '\\' && pos_ < input_.size()) {
++        const char e = input_[pos_++];
++        switch (e) {
++          case 'n':
++            out.push_back('\n');
++            break;
++          case 't':
++            out.push_back('\t');
++            break;
++          case 'r':
++            out.push_back('\r');
++            break;
++          case '\\':
++            out.push_back('\\');
++            break;
++          case '\'':
++            out.push_back('\'');
++            break;
++          case '"':
++            out.push_back('"');
++            break;
++          case '0':
++            out.push_back('\0');
++            break;
++          default:
++            out.push_back(e);
++            break;
++        }
++      } else {
++        out.push_back(c);
++      }
++    }
++    Fail("unterminated string literal in template expression");
++  }
++
++  std::string_view input_;
++  size_t pos_ = 0;
++  std::optional<ExprToken> peeked_;
++};
++
++class ExprParser {
++ public:
++  explicit ExprParser(std::string_view input) : lexer_(input) {}
++
++  ExprPtr Parse() {
++    ExprPtr e = ParseConditional();
++    if (lexer_.Peek().type != ExprToken::Type::kEof) {
++      Fail("unexpected token in expression: '" + lexer_.Peek().text + "'");
++    }
++    return e;
++  }
++
++ private:
++  bool IsKeyword(const std::string& word) {
++    return lexer_.Peek().type == ExprToken::Type::kIdent &&
++           lexer_.Peek().text == word;
++  }
++
++  bool MatchOp(const std::string& op) {
++    if (lexer_.Peek().type == ExprToken::Type::kOp &&
++        lexer_.Peek().text == op) {
++      lexer_.Take();
++      return true;
++    }
++    return false;
++  }
++
++  bool MatchKeyword(const std::string& word) {
++    if (IsKeyword(word)) {
++      lexer_.Take();
++      return true;
++    }
++    return false;
++  }
++
++  void ExpectOp(const std::string& op) {
++    if (!MatchOp(op)) Fail("expected '" + op + "' in template expression");
++  }
++
++  ExprPtr ParseConditional() {
++    ExprPtr expr = ParseOr();
++    if (IsKeyword("if")) {
++      lexer_.Take();
++      ExprPtr cond = ParseOr();
++      if (!MatchKeyword("else")) {
++        Fail("expected 'else' in conditional expression");
++      }
++      ExprPtr otherwise = ParseConditional();
++      auto e = MakeExpr(Expr::Kind::kConditional);
++      e->a = std::move(expr);
++      e->b = std::move(cond);
++      e->c = std::move(otherwise);
++      return e;
++    }
++    return expr;
++  }
++
++  ExprPtr ParseOr() {
++    ExprPtr left = ParseAnd();
++    while (MatchKeyword("or")) {
++      auto e = MakeExpr(Expr::Kind::kBinary);
++      e->op = "or";
++      e->a = std::move(left);
++      e->b = ParseAnd();
++      left = std::move(e);
++    }
++    return left;
++  }
++
++  ExprPtr ParseAnd() {
++    ExprPtr left = ParseNot();
++    while (MatchKeyword("and")) {
++      auto e = MakeExpr(Expr::Kind::kBinary);
++      e->op = "and";
++      e->a = std::move(left);
++      e->b = ParseNot();
++      left = std::move(e);
++    }
++    return left;
++  }
++
++  ExprPtr ParseNot() {
++    if (MatchKeyword("not")) {
++      auto e = MakeExpr(Expr::Kind::kUnary);
++      e->op = "not";
++      e->a = ParseNot();
++      return e;
++    }
++    return ParseCompare();
++  }
++
++  ExprPtr ParseCompare() {
++    ExprPtr left = ParseConcat();
++    while (true) {
++      const ExprToken tok = lexer_.Peek();
++      if (tok.type == ExprToken::Type::kOp &&
++          (tok.text == "==" || tok.text == "!=" || tok.text == "<" ||
++           tok.text == "<=" || tok.text == ">" || tok.text == ">=")) {
++        lexer_.Take();
++        auto e = MakeExpr(Expr::Kind::kBinary);
++        e->op = tok.text;
++        e->a = std::move(left);
++        e->b = ParseConcat();
++        left = std::move(e);
++        continue;
++      }
++      if (tok.type == ExprToken::Type::kIdent && tok.text == "in") {
++        lexer_.Take();
++        auto e = MakeExpr(Expr::Kind::kBinary);
++        e->op = "in";
++        e->a = std::move(left);
++        e->b = ParseConcat();
++        left = std::move(e);
++        continue;
++      }
++      if (tok.type == ExprToken::Type::kIdent && tok.text == "not") {
++        const ExprToken not_tok = lexer_.Take();
++        if (IsKeyword("in")) {
++          lexer_.Take();
++          auto e = MakeExpr(Expr::Kind::kBinary);
++          e->op = "not in";
++          e->a = std::move(left);
++          e->b = ParseConcat();
++          left = std::move(e);
++          continue;
++        }
++        lexer_.PushBack(not_tok);
++      }
++      if (tok.type == ExprToken::Type::kIdent && tok.text == "is") {
++        lexer_.Take();
++        bool negate = MatchKeyword("not");
++        const ExprToken test = lexer_.Take();
++        if (test.type != ExprToken::Type::kIdent) {
++          Fail("expected test name after 'is'");
++        }
++        auto e = MakeExpr(Expr::Kind::kTest);
++        e->name = test.text;
++        e->op = negate ? "not" : "";
++        e->a = std::move(left);
++        left = std::move(e);
++        continue;
++      }
++      break;
++    }
++    return left;
++  }
++
++  ExprPtr ParseConcat() {
++    ExprPtr left = ParseAdd();
++    while (MatchOp("~")) {
++      auto e = MakeExpr(Expr::Kind::kBinary);
++      e->op = "~";
++      e->a = std::move(left);
++      e->b = ParseAdd();
++      left = std::move(e);
++    }
++    return left;
++  }
++
++  ExprPtr ParseAdd() {
++    ExprPtr left = ParseMul();
++    while (true) {
++      const ExprToken tok = lexer_.Peek();
++      if (tok.type == ExprToken::Type::kOp &&
++          (tok.text == "+" || tok.text == "-")) {
++        lexer_.Take();
++        auto e = MakeExpr(Expr::Kind::kBinary);
++        e->op = tok.text;
++        e->a = std::move(left);
++        e->b = ParseMul();
++        left = std::move(e);
++        continue;
++      }
++      break;
++    }
++    return left;
++  }
++
++  ExprPtr ParseMul() {
++    ExprPtr left = ParseUnary();
++    while (true) {
++      const ExprToken tok = lexer_.Peek();
++      if (tok.type == ExprToken::Type::kOp &&
++          (tok.text == "*" || tok.text == "/" || tok.text == "//" ||
++           tok.text == "%")) {
++        lexer_.Take();
++        auto e = MakeExpr(Expr::Kind::kBinary);
++        e->op = tok.text;
++        e->a = std::move(left);
++        e->b = ParseUnary();
++        left = std::move(e);
++        continue;
++      }
++      break;
++    }
++    return left;
++  }
++
++  ExprPtr ParseUnary() {
++    const ExprToken tok = lexer_.Peek();
++    if (tok.type == ExprToken::Type::kOp &&
++        (tok.text == "-" || tok.text == "+")) {
++      lexer_.Take();
++      auto e = MakeExpr(Expr::Kind::kUnary);
++      e->op = tok.text;
++      e->a = ParseUnary();
++      return e;
++    }
++    return ParsePostfix();
++  }
++
++  // Parses "(a, b, key=val)" and returns positional and keyword args.
++  void ParseCallArgs(std::vector<ExprPtr>* args,
++                     std::vector<std::pair<std::string, ExprPtr>>* kwargs) {
++    ExpectOp("(");
++    if (MatchOp(")")) return;
++    while (true) {
++      // Look for a keyword argument: IDENT '=' (but not '==').
++      bool is_kw = false;
++      std::string kw_name;
++      if (lexer_.Peek().type == ExprToken::Type::kIdent) {
++        const ExprToken maybe = lexer_.Take();
++        if (lexer_.Peek().type == ExprToken::Type::kOp &&
++            lexer_.Peek().text == "=") {
++          lexer_.Take();
++          is_kw = true;
++          kw_name = maybe.text;
++        } else {
++          lexer_.PushBack(maybe);
++        }
++      }
++      ExprPtr value = ParseConditional();
++      if (is_kw) {
++        kwargs->emplace_back(kw_name, std::move(value));
++      } else {
++        args->push_back(std::move(value));
++      }
++      if (MatchOp(",")) {
++        if (MatchOp(")")) break;
++        continue;
++      }
++      ExpectOp(")");
++      break;
++    }
++  }
++
++  ExprPtr ParsePostfix() {
++    ExprPtr expr = ParsePrimary();
++    while (true) {
++      if (MatchOp(".")) {
++        const ExprToken name = lexer_.Take();
++        if (name.type != ExprToken::Type::kIdent) {
++          Fail("expected attribute name after '.'");
++        }
++        if (lexer_.Peek().type == ExprToken::Type::kOp &&
++            lexer_.Peek().text == "(") {
++          auto e = MakeExpr(Expr::Kind::kMethodCall);
++          e->name = name.text;
++          e->a = std::move(expr);
++          ParseCallArgs(&e->args, &e->kwargs);
++          expr = std::move(e);
++        } else {
++          auto e = MakeExpr(Expr::Kind::kAttr);
++          e->name = name.text;
++          e->a = std::move(expr);
++          expr = std::move(e);
++        }
++        continue;
++      }
++      if (MatchOp("[")) {
++        if (!MatchOp(":")) {
++          ExprPtr first = ParseConditional();
++          if (MatchOp("]")) {
++            auto e = MakeExpr(Expr::Kind::kIndex);
++            e->a = std::move(expr);
++            e->b = std::move(first);
++            expr = std::move(e);
++            continue;
++          }
++          if (!MatchOp(":")) {
++            Fail("expected ']' or ':' in subscript");
++          }
++          auto slice = MakeExpr(Expr::Kind::kSlice);
++          slice->a = std::move(expr);
++          slice->args.push_back(std::move(first));
++          if (MatchOp("]")) {
++            expr = std::move(slice);
++            continue;
++          }
++          if (!MatchOp(":")) {
++            slice->args.push_back(ParseConditional());
++            if (MatchOp("]")) {
++              expr = std::move(slice);
++              continue;
++            }
++            if (!MatchOp(":")) {
++              Fail("expected ']' or ':' in slice");
++            }
++          } else {
++            slice->args.push_back(nullptr);
++          }
++          if (!MatchOp("]")) {
++            slice->args.push_back(ParseConditional());
++            ExpectOp("]");
++          } else {
++            slice->args.push_back(nullptr);
++          }
++          expr = std::move(slice);
++          continue;
++        }
++        // Started with ':' — e.g. arr[:2] or arr[::2].
++        auto slice = MakeExpr(Expr::Kind::kSlice);
++        slice->a = std::move(expr);
++        slice->args.push_back(nullptr);
++        if (MatchOp("]")) {
++          slice->args.push_back(nullptr);
++          expr = std::move(slice);
++          continue;
++        }
++        if (!MatchOp(":")) {
++          slice->args.push_back(ParseConditional());
++          if (MatchOp("]")) {
++            expr = std::move(slice);
++            continue;
++          }
++          if (!MatchOp(":")) {
++            Fail("expected ']' or ':' in slice");
++          }
++        } else {
++          slice->args.push_back(nullptr);
++        }
++        if (!MatchOp("]")) {
++          slice->args.push_back(ParseConditional());
++          ExpectOp("]");
++        } else {
++          slice->args.push_back(nullptr);
++        }
++        expr = std::move(slice);
++        continue;
++      }
++      if (MatchOp("|")) {
++        const ExprToken name = lexer_.Take();
++        if (name.type != ExprToken::Type::kIdent) {
++          Fail("expected filter name after '|'");
++        }
++        auto e = MakeExpr(Expr::Kind::kFilter);
++        e->name = name.text;
++        e->a = std::move(expr);
++        if (lexer_.Peek().type == ExprToken::Type::kOp &&
++            lexer_.Peek().text == "(") {
++          ParseCallArgs(&e->args, &e->kwargs);
++        }
++        expr = std::move(e);
++        continue;
++      }
++      break;
++    }
++    return expr;
++  }
++
++  ExprPtr ParsePrimary() {
++    const ExprToken tok = lexer_.Take();
++    switch (tok.type) {
++      case ExprToken::Type::kNumber: {
++        auto e = MakeExpr(Expr::Kind::kLiteral);
++        e->literal = tok.number;
++        return e;
++      }
++      case ExprToken::Type::kString: {
++        auto e = MakeExpr(Expr::Kind::kLiteral);
++        e->literal = tok.text;
++        return e;
++      }
++      case ExprToken::Type::kIdent: {
++        if (tok.text == "true" || tok.text == "True") {
++          auto e = MakeExpr(Expr::Kind::kLiteral);
++          e->literal = true;
++          return e;
++        }
++        if (tok.text == "false" || tok.text == "False") {
++          auto e = MakeExpr(Expr::Kind::kLiteral);
++          e->literal = false;
++          return e;
++        }
++        if (tok.text == "none" || tok.text == "None" ||
++            tok.text == "null") {
++          auto e = MakeExpr(Expr::Kind::kLiteral);
++          e->literal = nullptr;
++          return e;
++        }
++        if (lexer_.Peek().type == ExprToken::Type::kOp &&
++            lexer_.Peek().text == "(") {
++          auto e = MakeExpr(Expr::Kind::kCall);
++          e->name = tok.text;
++          ParseCallArgs(&e->args, &e->kwargs);
++          return e;
++        }
++        auto e = MakeExpr(Expr::Kind::kVar);
++        e->name = tok.text;
++        return e;
++      }
++      case ExprToken::Type::kOp: {
++        if (tok.text == "(") {
++          ExprPtr inner = ParseConditional();
++          ExpectOp(")");
++          return inner;
++        }
++        if (tok.text == "[") {
++          auto e = MakeExpr(Expr::Kind::kList);
++          if (!MatchOp("]")) {
++            while (true) {
++              e->args.push_back(ParseConditional());
++              if (MatchOp(",")) {
++                if (MatchOp("]")) break;
++                continue;
++              }
++              ExpectOp("]");
++              break;
++            }
++          }
++          return e;
++        }
++        Fail("unexpected operator '" + tok.text + "' in expression");
++      }
++      default:
++        Fail("unexpected token in expression");
++    }
++  }
++
++  ExprLexer lexer_;
++};
++
++// ---------------------------------------------------------------------------
++// Evaluator
++// ---------------------------------------------------------------------------
++
++class Evaluator {
++ public:
++  using Scope = std::map<std::string, Json>;
++
++  explicit Evaluator(std::vector<Scope>* scopes) : scopes_(scopes) {}
++
++  Json Eval(const Expr& e) {
++    switch (e.kind) {
++      case Expr::Kind::kLiteral:
++        return e.literal;
++      case Expr::Kind::kVar:
++        return Lookup(e.name);
++      case Expr::Kind::kAttr:
++        return EvalAttr(e);
++      case Expr::Kind::kIndex: {
++        Json base = Eval(*e.a);
++        Json idx = Eval(*e.b);
++        return Index(base, idx);
++      }
++      case Expr::Kind::kSlice:
++        return EvalSlice(e);
++      case Expr::Kind::kUnary: {
++        const Json v = Eval(*e.a);
++        if (e.op == "not") return !IsTruthy(v);
++        if (e.op == "-") return -ToDouble(v);
++        if (e.op == "+") return ToDouble(v);
++        Fail("unknown unary operator '" + e.op + "'");
++      }
++      case Expr::Kind::kBinary:
++        return EvalBinary(e);
++      case Expr::Kind::kConditional:
++        return IsTruthy(Eval(*e.b)) ? Eval(*e.a) : Eval(*e.c);
++      case Expr::Kind::kFilter:
++        return EvalFilter(e);
++      case Expr::Kind::kTest:
++        return EvalTest(e);
++      case Expr::Kind::kCall:
++        return EvalCall(e);
++      case Expr::Kind::kMethodCall:
++        return EvalMethodCall(e);
++      case Expr::Kind::kList: {
++        Json out = Json::array();
++        for (const auto& arg : e.args) out.push_back(Eval(*arg));
++        return out;
++      }
++    }
++    Fail("unhandled expression kind");
++  }
++
++  Json Lookup(const std::string& name) const {
++    for (auto it = scopes_->rbegin(); it != scopes_->rend(); ++it) {
++      auto found = it->find(name);
++      if (found != it->end()) return found->second;
++    }
++    return nullptr;
++  }
++
++  void SetVarValue(const std::string& name, Json value) {
++    (*scopes_)[scopes_->size() - 1][name] = std::move(value);
++  }
++
++ private:
++  Json EvalAttr(const Expr& e) {
++    const Json base = Eval(*e.a);
++    if (base.is_object()) {
++      auto it = base.find(e.name);
++      if (it != base.end()) return *it;
++      return nullptr;
++    }
++    if (e.name == "length") {
++      return static_cast<int64_t>(base.size());
++    }
++    return nullptr;
++  }
++
++  static Json Index(const Json& base, const Json& idx) {
++    if (base.is_array()) {
++      int64_t i = ToInt(idx);
++      const int64_t size = static_cast<int64_t>(base.size());
++      if (i < 0) i += size;
++      if (i < 0 || i >= size) return nullptr;
++      return base[static_cast<size_t>(i)];
++    }
++    if (base.is_null()) return nullptr;
++    if (base.is_object()) {
++      if (!idx.is_string()) return nullptr;
++      const std::string key = idx.get<std::string>();
++      auto it = base.find(key);
++      if (it != base.end()) return *it;
++      return nullptr;
++    }
++    if (base.is_string()) {
++      const std::string s = base.get<std::string>();
++      int64_t i = ToInt(idx);
++      const int64_t size = static_cast<int64_t>(s.size());
++      if (i < 0) i += size;
++      if (i < 0 || i >= size) return nullptr;
++      return std::string(1, s[static_cast<size_t>(i)]);
++    }
++    return nullptr;
++  }
++
++  Json EvalSlice(const Expr& e) {
++    const Json base = Eval(*e.a);
++    if (!base.is_array() && !base.is_string()) {
++      if (base.is_null()) return nullptr;
++      Fail("cannot slice a non-sequence value");
++    }
++    const int64_t size = static_cast<int64_t>(base.size());
++    const int64_t step =
++        (e.args.size() > 2 && e.args[2]) ? ToInt(Eval(*e.args[2])) : 1;
++    if (step == 0) Fail("slice step cannot be zero");
++    std::optional<int64_t> start_opt;
++    if (!e.args.empty() && e.args[0]) {
++      start_opt = ToInt(Eval(*e.args[0]));
++    }
++    std::optional<int64_t> stop_opt;
++    if (e.args.size() > 1 && e.args[1]) {
++      stop_opt = ToInt(Eval(*e.args[1]));
++    }
++    int64_t start = start_opt.value_or(step > 0 ? 0 : size - 1);
++    int64_t stop = stop_opt.value_or(step > 0 ? size : -1);
++    if (!start_opt.has_value() && step > 0) start = 0;
++    if (!stop_opt.has_value() && step > 0) stop = size;
++    if (start < 0) start += size;
++    if (stop < 0) stop += size;
++    if (step > 0) {
++      start = std::max<int64_t>(0, std::min<int64_t>(start, size));
++      stop = std::max<int64_t>(0, std::min<int64_t>(stop, size));
++    } else {
++      start = std::min<int64_t>(size - 1, start);
++      start = std::max<int64_t>(-1, start);
++      stop = std::min<int64_t>(size - 1, stop);
++      stop = std::max<int64_t>(-1, stop);
++    }
++    if (base.is_string()) {
++      const std::string s = base.get<std::string>();
++      std::string out;
++      for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) {
++        if (i >= 0 && i < size) out.push_back(s[static_cast<size_t>(i)]);
++      }
++      return out;
++    }
++    Json out = Json::array();
++    for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) {
++      if (i >= 0 && i < size) out.push_back(base[static_cast<size_t>(i)]);
++    }
++    return out;
++  }
++
++  Json EvalBinary(const Expr& e) {
++    if (e.op == "and") {
++      Json left = Eval(*e.a);
++      if (!IsTruthy(left)) return left;
++      return Eval(*e.b);
++    }
++    if (e.op == "or") {
++      Json left = Eval(*e.a);
++      if (IsTruthy(left)) return left;
++      return Eval(*e.b);
++    }
++    const Json left = Eval(*e.a);
++    const Json right = Eval(*e.b);
++    if (e.op == "==") {
++      if (left.is_number() && right.is_number()) {
++        return ToDouble(left) == ToDouble(right);
++      }
++      return left == right;
++    }
++    if (e.op == "!=") {
++      if (left.is_number() && right.is_number()) {
++        return ToDouble(left) != ToDouble(right);
++      }
++      return left != right;
++    }
++    if (e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=") {
++      int cmp = 0;
++      if (left.is_number() && right.is_number()) {
++        const double l = ToDouble(left);
++        const double r = ToDouble(right);
++        cmp = l < r ? -1 : (l > r ? 1 : 0);
++      } else if (left.is_string() && right.is_string()) {
++        const std::string l = left.get<std::string>();
++        const std::string r = right.get<std::string>();
++        cmp = l < r ? -1 : (l > r ? 1 : 0);
++      } else if (left.is_null() || right.is_null()) {
++        cmp = left.is_null() && right.is_null() ? 0 : (left.is_null() ? -1 : 1);
++      } else {
++        Fail("cannot compare values of different types");
++      }
++      if (e.op == "<") return cmp < 0;
++      if (e.op == "<=") return cmp <= 0;
++      if (e.op == ">") return cmp > 0;
++      return cmp >= 0;
++    }
++    if (e.op == "in" || e.op == "not in") {
++      bool found = false;
++      if (right.is_string()) {
++        if (left.is_string()) {
++          found = right.get<std::string>().find(left.get<std::string>()) !=
++                  std::string::npos;
++        }
++      } else if (right.is_array()) {
++        for (const auto& item : right) {
++          if (item == left) {
++            found = true;
++            break;
++          }
++        }
++      } else if (right.is_object() && left.is_string()) {
++        found = right.contains(left.get<std::string>());
++      }
++      return e.op == "in" ? found : !found;
++    }
++    if (e.op == "~") {
++      std::string l;
++      std::string r;
++      if (left.is_string()) {
++        l = left.get<std::string>();
++      } else {
++        l = left.is_null() ? "" : ToOutputString(left);
++      }
++      if (right.is_string()) {
++        r = right.get<std::string>();
++      } else {
++        r = right.is_null() ? "" : ToOutputString(right);
++      }
++      return l + r;
++    }
++    if (e.op == "+") {
++      if (left.is_string() && right.is_string()) {
++        return left.get<std::string>() + right.get<std::string>();
++      }
++      if (left.is_string() || right.is_string()) {
++        return ToOutputString(left) + ToOutputString(right);
++      }
++      if (left.is_array() && right.is_array()) {
++        Json out = left;
++        for (const auto& item : right) out.push_back(item);
++        return out;
++      }
++      return ToDouble(left) + ToDouble(right);
++    }
++    if (e.op == "-") return ToDouble(left) - ToDouble(right);
++    if (e.op == "*") {
++      if (left.is_string() && right.is_number()) {
++        std::string out;
++        const int64_t n = ToInt(right);
++        for (int64_t i = 0; i < n; ++i) out += left.get<std::string>();
++        return out;
++      }
++      return ToDouble(left) * ToDouble(right);
++    }
++    if (e.op == "/") {
++      const double r = ToDouble(right);
++      if (r == 0.0) Fail("division by zero");
++      return ToDouble(left) / r;
++    }
++    if (e.op == "//") {
++      const double r = ToDouble(right);
++      if (r == 0.0) Fail("division by zero");
++      return std::floor(ToDouble(left) / r);
++    }
++    if (e.op == "%") {
++      const int64_t r = ToInt(right);
++      if (r == 0) Fail("modulo by zero");
++      const int64_t l = ToInt(left);
++      // Python-style positive modulo.
++      const int64_t m = l % r;
++      return (m != 0 && ((m < 0) != (r < 0))) ? m + r : m;
++    }
++    if (e.op == "**") {
++      return std::pow(ToDouble(left), ToDouble(right));
++    }
++    Fail("unknown binary operator '" + e.op + "'");
++  }
++
++  static std::string TrimChars(const std::string& input, const std::string& chars,
++                               bool left, bool right) {
++    size_t start = 0;
++    size_t end = input.size();
++    if (left) {
++      while (start < end &&
++             chars.find(input[start]) != std::string::npos) {
++        ++start;
++      }
++    }
++    if (right) {
++      while (end > start &&
++             chars.find(input[end - 1]) != std::string::npos) {
++        --end;
++      }
++    }
++    return input.substr(start, end - start);
++  }
++
++  static std::string TrimSpace(const std::string& input, bool left,
++                               bool right) {
++    size_t start = 0;
++    size_t end = input.size();
++    auto is_space = [](char c) {
++      return std::isspace(static_cast<unsigned char>(c)) != 0;
++    };
++    if (left) {
++      while (start < end && is_space(input[start])) ++start;
++    }
++    if (right) {
++      while (end > start && is_space(input[end - 1])) --end;
++    }
++    return input.substr(start, end - start);
++  }
++
++  static std::string ReplaceAll(const std::string& s, const std::string& from,
++                                const std::string& to) {
++    if (from.empty()) return s;
++    std::string out = s;
++    size_t pos = 0;
++    while ((pos = out.find(from, pos)) != std::string::npos) {
++      out.replace(pos, from.size(), to);
++      pos += to.size();
++    }
++    return out;
++  }
++
++  static Json SplitString(const std::string& s, const std::string& sep) {
++    Json out = Json::array();
++    if (sep.empty()) {
++      for (char c : s) out.push_back(std::string(1, c));
++      return out;
++    }
++    size_t start = 0;
++    while (true) {
++      const size_t pos = s.find(sep, start);
++      if (pos == std::string::npos) {
++        out.push_back(s.substr(start));
++        break;
++      }
++      out.push_back(s.substr(start, pos - start));
++      start = pos + sep.size();
++    }
++    return out;
++  }
++
++  Json ApplyStringOp(const std::string& name, const std::string& s,
++                     const std::vector<Json>& args) {
++    if (name == "trim" || name == "strip") {
++      if (!args.empty()) {
++        return TrimChars(s, ToOutputString(args[0]), true, true);
++      }
++      return TrimSpace(s, true, true);
++    }
++    if (name == "lstrip") {
++      if (!args.empty()) {
++        return TrimChars(s, ToOutputString(args[0]), true, false);
++      }
++      return TrimSpace(s, true, false);
++    }
++    if (name == "rstrip") {
++      if (!args.empty()) {
++        return TrimChars(s, ToOutputString(args[0]), false, true);
++      }
++      return TrimSpace(s, false, true);
++    }
++    if (name == "upper") {
++      std::string out = s;
++      for (char& c : out) {
++        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
++      }
++      return out;
++    }
++    if (name == "lower") {
++      std::string out = s;
++      for (char& c : out) {
++        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++      }
++      return out;
++    }
++    if (name == "replace") {
++      if (args.size() < 2) Fail("replace requires two arguments");
++      return ReplaceAll(s, ToOutputString(args[0]), ToOutputString(args[1]));
++    }
++    if (name == "split") {
++      const std::string sep = args.empty() ? " " : ToOutputString(args[0]);
++      return SplitString(s, sep);
++    }
++    if (name == "startswith") {
++      if (args.empty()) return false;
++      const std::string prefix = ToOutputString(args[0]);
++      return s.compare(0, prefix.size(), prefix) == 0;
++    }
++    if (name == "endswith") {
++      if (args.empty()) return false;
++      const std::string suffix = ToOutputString(args[0]);
++      if (suffix.size() > s.size()) return false;
++      return s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
++    }
++    Fail("unknown string method/filter '" + name + "'");
++  }
++
++  Json EvalFilter(const Expr& e) {
++    const Json base = Eval(*e.a);
++    std::vector<Json> args;
++    for (const auto& arg : e.args) args.push_back(Eval(*arg));
++    const std::string& name = e.name;
++    if (name == "trim" || name == "strip" || name == "lstrip" ||
++        name == "rstrip" || name == "upper" || name == "lower" ||
++        name == "replace") {
++      return ApplyStringOp(name, ToOutputString(base), args);
++    }
++    if (name == "length" || name == "count") {
++      return static_cast<int64_t>(base.size());
++    }
++    if (name == "first") {
++      if (base.is_array() && !base.empty()) return base[0];
++      if (base.is_string() && !base.get<std::string>().empty()) {
++        return std::string(1, base.get<std::string>()[0]);
++      }
++      return nullptr;
++    }
++    if (name == "last") {
++      if (base.is_array() && !base.empty()) return base[base.size() - 1];
++      if (base.is_string() && !base.get<std::string>().empty()) {
++        return std::string(1, base.get<std::string>().back());
++      }
++      return nullptr;
++    }
++    if (name == "join") {
++      const std::string sep = args.empty() ? "" : ToOutputString(args[0]);
++      std::string out;
++      if (base.is_array()) {
++        for (size_t i = 0; i < base.size(); ++i) {
++          if (i > 0) out += sep;
++          out += ToOutputString(base[i]);
++        }
++      } else {
++        out = ToOutputString(base);
++      }
++      return out;
++    }
++    if (name == "tojson") {
++      return base.dump();
++    }
++    if (name == "split") {
++      const std::string sep = args.empty() ? " " : ToOutputString(args[0]);
++      return SplitString(ToOutputString(base), sep);
++    }
++    if (name == "items") {
++      Json out = Json::array();
++      if (base.is_object()) {
++        for (auto it = base.begin(); it != base.end(); ++it) {
++          out.push_back(Json::array({it.key(), it.value()}));
++        }
++      }
++      return out;
++    }
++    if (name == "default" || name == "d") {
++      if (base.is_null()) return args.empty() ? Json("") : args[0];
++      return base;
++    }
++    if (name == "string") return ToOutputString(base);
++    if (name == "int") return ToInt(base);
++    if (name == "list") {
++      if (base.is_array()) return base;
++      if (base.is_string()) return SplitString(base.get<std::string>(), "");
++      return Json::array({base});
++    }
++    if (name == "safe") return base;
++    Fail("unknown filter '" + name + "'");
++  }
++
++  Json EvalTest(const Expr& e) {
++    const Json base = Eval(*e.a);
++    bool result = false;
++    if (e.name == "string") {
++      result = base.is_string();
++    } else if (e.name == "iterable") {
++      result = base.is_array() || base.is_object() || base.is_string();
++    } else if (e.name == "defined") {
++      result = !base.is_null();
++    } else if (e.name == "undefined") {
++      result = base.is_null();
++    } else if (e.name == "none" || e.name == "null") {
++      result = base.is_null();
++    } else if (e.name == "boolean") {
++      result = base.is_boolean();
++    } else if (e.name == "number" || e.name == "integer" ||
++               e.name == "float") {
++      result = base.is_number();
++    } else if (e.name == "mapping") {
++      result = base.is_object();
++    } else if (e.name == "sequence") {
++      result = base.is_array();
++    } else if (e.name == "true") {
++      result = base.is_boolean() && base.get<bool>();
++    } else if (e.name == "false") {
++      result = base.is_boolean() && !base.get<bool>();
++    } else if (e.name == "even") {
++      result = base.is_number() && (ToInt(base) % 2 == 0);
++    } else if (e.name == "odd") {
++      result = base.is_number() && (ToInt(base) % 2 != 0);
++    } else {
++      Fail("unknown test '" + e.name + "'");
++    }
++    if (e.op == "not") result = !result;
++    return result;
++  }
++
++  std::string StrftimeNow(const std::string& format) {
++    const Json now_val = Lookup("now");
++    int64_t timestamp = 0;
++    if (now_val.is_number()) {
++      timestamp = ToInt(now_val);
++    } else if (now_val.is_string()) {
++      char* end = nullptr;
++      const std::string s = now_val.get<std::string>();
++      timestamp = std::strtoll(s.c_str(), &end, 10);
++    } else {
++      timestamp = static_cast<int64_t>(std::time(nullptr));
++    }
++    const absl::CivilSecond cs = absl::ToCivilSecond(
++        absl::FromUnixSeconds(timestamp), absl::UTCTimeZone());
++    static const char* kMonths[] = {"January",   "February", "March",
++                                    "April",     "May",      "June",
++                                    "July",      "August",   "September",
++                                    "October",   "November", "December"};
++    static const char* kMonthsShort[] = {"Jan", "Feb", "Mar", "Apr",
++                                         "May", "Jun", "Jul", "Aug",
++                                         "Sep", "Oct", "Nov", "Dec"};
++    static const char* kDays[] = {"Sunday",   "Monday", "Tuesday",
++                                  "Wednesday", "Thursday", "Friday",
++                                  "Saturday"};
++    static const char* kDaysShort[] = {"Sun", "Mon", "Tue", "Wed",
++                                       "Thu", "Fri", "Sat"};
++    const int year = cs.year();
++    const int month = cs.month();
++    const int day = cs.day();
++    const int hour = cs.hour();
++    const int minute = cs.minute();
++    const int second = cs.second();
++    // absl::Weekday uses cctz's lowercase enum names.
++    const absl::Weekday wd = absl::GetWeekday(cs);
++    const int weekday_index =
++        (wd == absl::Weekday::sunday)
++            ? 0
++            : (wd == absl::Weekday::monday)
++                  ? 1
++                  : (wd == absl::Weekday::tuesday)
++                        ? 2
++                        : (wd == absl::Weekday::wednesday)
++                              ? 3
++                              : (wd == absl::Weekday::thursday)
++                                    ? 4
++                                    : (wd == absl::Weekday::friday) ? 5 : 6;
++    const int day_of_year = absl::GetYearDay(cs);
++    const int weekday = weekday_index;
++    std::string out;
++    for (size_t i = 0; i < format.size(); ++i) {
++      if (format[i] != '%' || i + 1 >= format.size()) {
++        out.push_back(format[i]);
++        continue;
++      }
++      const char spec = format[++i];
++      char buf[32];
++      switch (spec) {
++        case 'Y':
++          std::snprintf(buf, sizeof(buf), "%04d", year);
++          out += buf;
++          break;
++        case 'y':
++          std::snprintf(buf, sizeof(buf), "%02d", ((year % 100) + 100) % 100);
++          out += buf;
++          break;
++        case 'm':
++          std::snprintf(buf, sizeof(buf), "%02d", month);
++          out += buf;
++          break;
++        case 'd':
++          std::snprintf(buf, sizeof(buf), "%02d", day);
++          out += buf;
++          break;
++        case 'e':
++          std::snprintf(buf, sizeof(buf), "%2d", day);
++          out += buf;
++          break;
++        case 'H':
++          std::snprintf(buf, sizeof(buf), "%02d", hour);
++          out += buf;
++          break;
++        case 'M':
++          std::snprintf(buf, sizeof(buf), "%02d", minute);
++          out += buf;
++          break;
++        case 'S':
++          std::snprintf(buf, sizeof(buf), "%02d", second);
++          out += buf;
++          break;
++        case 'B':
++          out += kMonths[(month - 1) % 12];
++          break;
++        case 'b':
++        case 'h':
++          out += kMonthsShort[(month - 1) % 12];
++          break;
++        case 'A':
++          out += kDays[weekday_index % 7];
++          break;
++        case 'a':
++          out += kDaysShort[weekday_index % 7];
++          break;
++        case 'j':
++          std::snprintf(buf, sizeof(buf), "%03d", day_of_year);
++          out += buf;
++          break;
++        case 'w':
++          out += std::to_string(weekday_index);
++          break;
++        case 'p':
++          out += hour < 12 ? "AM" : "PM";
++          break;
++        case 'I': {
++          int h12 = hour % 12;
++          if (h12 == 0) h12 = 12;
++          std::snprintf(buf, sizeof(buf), "%02d", h12);
++          out += buf;
++          break;
++        }
++        case '%':
++          out.push_back('%');
++          break;
++        default:
++          out.push_back('%');
++          out.push_back(spec);
++          break;
++      }
++    }
++    (void)weekday;
++    (void)kDays;
++    return out;
++  }
++
++  Json EvalCall(const Expr& e) {
++    if (e.name == "strftime_now") {
++      std::string format = "%Y-%m-%d";
++      if (!e.args.empty()) format = ToOutputString(Eval(*e.args[0]));
++      return StrftimeNow(format);
++    }
++    if (e.name == "raise_exception") {
++      std::string msg = "template raised an exception";
++      if (!e.args.empty()) msg = ToOutputString(Eval(*e.args[0]));
++      Fail(msg);
++    }
++    if (e.name == "namespace" || e.name == "dict") {
++      Json obj = Json::object();
++      for (const auto& [name, expr] : e.kwargs) {
++        obj[name] = Eval(*expr);
++      }
++      if (e.name == "dict" && !e.args.empty()) {
++        const Json arg = Eval(*e.args[0]);
++        if (arg.is_object()) {
++          for (auto it = arg.begin(); it != arg.end(); ++it) {
++            obj[it.key()] = it.value();
++          }
++        }
++      }
++      return obj;
++    }
++    if (e.name == "range") {
++      int64_t start = 0;
++      int64_t stop = 0;
++      int64_t step = 1;
++      if (e.args.size() == 1) {
++        stop = ToInt(Eval(*e.args[0]));
++      } else if (e.args.size() >= 2) {
++        start = ToInt(Eval(*e.args[0]));
++        stop = ToInt(Eval(*e.args[1]));
++        if (e.args.size() >= 3) step = ToInt(Eval(*e.args[2]));
++      }
++      if (step == 0) Fail("range step cannot be zero");
++      Json out = Json::array();
++      for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) {
++        out.push_back(i);
++      }
++      return out;
++    }
++    if (e.name == "length") {
++      return e.args.empty() ? Json(0)
++                            : Json(static_cast<int64_t>(Eval(*e.args[0]).size()));
++    }
++    if (e.name == "string") {
++      return e.args.empty() ? Json("") : Json(ToOutputString(Eval(*e.args[0])));
++    }
++    if (e.name == "int") {
++      return e.args.empty() ? Json(0) : Json(ToInt(Eval(*e.args[0])));
++    }
++    if (e.name == "bool") {
++      return e.args.empty() ? Json(false) : Json(IsTruthy(Eval(*e.args[0])));
++    }
++    Fail("unknown function '" + e.name + "'");
++  }
++
++  Json EvalMethodCall(const Expr& e) {
++    const Json base = Eval(*e.a);
++    std::vector<Json> args;
++    for (const auto& arg : e.args) args.push_back(Eval(*arg));
++    const std::string& name = e.name;
++    if (name == "strip" || name == "lstrip" || name == "rstrip" ||
++        name == "upper" || name == "lower" || name == "replace" ||
++        name == "split" || name == "startswith" || name == "endswith") {
++      return ApplyStringOp(name, ToOutputString(base), args);
++    }
++    if (name == "join") {
++      if (base.is_array()) {
++        const std::string sep = args.empty() ? "" : ToOutputString(args[0]);
++        std::string out;
++        for (size_t i = 0; i < base.size(); ++i) {
++          if (i > 0) out += sep;
++          out += ToOutputString(base[i]);
++        }
++        return out;
++      }
++      return ToOutputString(base);
++    }
++    if (name == "items") {
++      Json out = Json::array();
++      if (base.is_object()) {
++        for (auto it = base.begin(); it != base.end(); ++it) {
++          out.push_back(Json::array({it.key(), it.value()}));
++        }
++      }
++      return out;
++    }
++    if (name == "keys" && base.is_object()) {
++      Json out = Json::array();
++      for (auto it = base.begin(); it != base.end(); ++it) {
++        out.push_back(it.key());
++      }
++      return out;
++    }
++    if (name == "values" && base.is_object()) {
++      Json out = Json::array();
++      for (auto it = base.begin(); it != base.end(); ++it) {
++        out.push_back(it.value());
++      }
++      return out;
++    }
++    if (name == "get" && base.is_object()) {
++      if (args.empty()) return nullptr;
++      const std::string key = ToOutputString(args[0]);
++      auto it = base.find(key);
++      if (it != base.end()) return *it;
++      return args.size() > 1 ? args[1] : Json(nullptr);
++    }
++    if (name == "tojson") {
++      return base.dump();
++    }
++    Fail("unknown method '" + name + "'");
++  }
++
++  std::vector<Scope>* scopes_;
++};
++
++// ---------------------------------------------------------------------------
++// Template tokenizer
++// ---------------------------------------------------------------------------
++
++struct RawToken {
++  enum class Type { kText, kOutput, kStmt, kComment };
++  Type type = Type::kText;
++  std::string text;  // Raw text for kText; trimmed inner content for tags.
++  size_t start = 0;
++  size_t end = 0;
++  bool trim_left = false;
++  bool trim_right = false;
++};
++
++std::vector<RawToken> LexTemplate(std::string_view src) {
++  std::vector<RawToken> tokens;
++  size_t pos = 0;
++  while (pos < src.size()) {
++    size_t next = std::string_view::npos;
++    for (const char* delim : {"{{", "{%", "{#"}) {
++      const size_t found = src.find(delim, pos);
++      if (found != std::string_view::npos &&
++          (next == std::string_view::npos || found < next)) {
++        next = found;
++      }
++    }
++    if (next == std::string_view::npos) {
++      RawToken t;
++      t.type = RawToken::Type::kText;
++      t.text = std::string(src.substr(pos));
++      t.start = pos;
++      t.end = src.size();
++      tokens.push_back(std::move(t));
++      break;
++    }
++    if (next > pos) {
++      RawToken t;
++      t.type = RawToken::Type::kText;
++      t.text = std::string(src.substr(pos, next - pos));
++      t.start = pos;
++      t.end = next;
++      tokens.push_back(std::move(t));
++    }
++    const std::string_view open = src.substr(next, 2);
++    RawToken::Type type;
++    std::string_view close;
++    if (open == "{{") {
++      type = RawToken::Type::kOutput;
++      close = "}}";
++    } else if (open == "{%") {
++      type = RawToken::Type::kStmt;
++      close = "%}";
++    } else {
++      type = RawToken::Type::kComment;
++      close = "#}";
++    }
++    size_t content_start = next + 2;
++    size_t close_pos = src.find(close, content_start);
++    if (close_pos == std::string_view::npos) {
++      Fail("unterminated template tag");
++    }
++    RawToken t;
++    t.type = type;
++    t.start = next;
++    t.end = close_pos + 2;
++    if (content_start < close_pos && src[content_start] == '-') {
++      t.trim_left = true;
++      ++content_start;
++    }
++    size_t content_end = close_pos;
++    if (content_end > content_start + 1 && src[content_end - 1] == '-') {
++      t.trim_right = true;
++      --content_end;
++    } else if (content_end > content_start && src[content_end - 1] == '-' &&
++               content_start < content_end) {
++      // Tag like {%- -%} with empty body is not valid, but handle leniently.
++      t.trim_right = true;
++      --content_end;
++    }
++    t.text = std::string(src.substr(content_start, content_end - content_start));
++    size_t b = 0;
++    while (b < t.text.size() &&
++           std::isspace(static_cast<unsigned char>(t.text[b]))) {
++      ++b;
++    }
++    size_t e = t.text.size();
++    while (e > b && std::isspace(static_cast<unsigned char>(t.text[e - 1]))) {
++      --e;
++    }
++    t.text = t.text.substr(b, e - b);
++    tokens.push_back(std::move(t));
++    pos = close_pos + 2;
++  }
++
++  auto is_space = [](char c) {
++    return std::isspace(static_cast<unsigned char>(c)) != 0;
++  };
++  // Apply whitespace control to the text tokens.
++  for (size_t i = 0; i < tokens.size(); ++i) {
++    if (tokens[i].type != RawToken::Type::kText) continue;
++    std::string text = tokens[i].text;
++    const RawToken* prev_tag = nullptr;
++    for (size_t j = i; j > 0; --j) {
++      if (tokens[j - 1].type != RawToken::Type::kText) {
++        prev_tag = &tokens[j - 1];
++        break;
++      }
++    }
++    const RawToken* next_tag = nullptr;
++    for (size_t j = i + 1; j < tokens.size(); ++j) {
++      if (tokens[j].type != RawToken::Type::kText) {
++        next_tag = &tokens[j];
++        break;
++      }
++    }
++    size_t left_off = 0;
++    size_t right_off = text.size();
++    const bool has_next_tag_after = next_tag != nullptr;
++    if (prev_tag != nullptr) {
++      if (prev_tag->trim_right) {
++        // Strip all leading whitespace.
++        while (left_off < right_off && is_space(text[left_off])) ++left_off;
++      } else if (prev_tag->type != RawToken::Type::kOutput) {
++        // trim_blocks: remove a single newline after a block/comment tag.
++        if (left_off < right_off && text[left_off] == '\r' &&
++            left_off + 1 < right_off && text[left_off + 1] == '\n') {
++          left_off += 2;
++        } else if (left_off < right_off && text[left_off] == '\n') {
++          left_off += 1;
++        }
++      }
++    }
++    if (has_next_tag_after) {
++      if (next_tag->trim_left) {
++        while (right_off > left_off && is_space(text[right_off - 1])) {
++          --right_off;
++        }
++      } else if (next_tag->type != RawToken::Type::kOutput) {
++        // lstrip_blocks: strip spaces/tabs from the start of the line up to
++        // the block tag, if the tag is preceded only by whitespace on its
++        // line.
++        const size_t line_start =
++            next_tag->start == 0
++                ? 0
++                : (src.rfind('\n', next_tag->start - 1) ==
++                           std::string_view::npos
++                       ? 0
++                       : src.rfind('\n', next_tag->start - 1) + 1);
++        if (line_start >= tokens[i].start) {
++          bool only_ws = true;
++          for (size_t p = line_start; p < next_tag->start; ++p) {
++            if (src[p] != ' ' && src[p] != '\t') {
++              only_ws = false;
++              break;
++            }
++          }
++          if (only_ws) {
++            const size_t strip_start = line_start - tokens[i].start;
++            if (strip_start >= left_off && strip_start <= right_off) {
++              right_off = strip_start;
++            }
++          }
++        }
++      }
++    }
++    if (right_off < left_off) right_off = left_off;
++    tokens[i].text = text.substr(left_off, right_off - left_off);
++  }
++  std::vector<RawToken> filtered;
++  filtered.reserve(tokens.size());
++  for (auto& t : tokens) {
++    if (t.type == RawToken::Type::kText && t.text.empty()) continue;
++    filtered.push_back(std::move(t));
++  }
++  return filtered;
++}
++
++// ---------------------------------------------------------------------------
++// Template parser
++// ---------------------------------------------------------------------------
++
++struct Node {
++  enum class Kind { kText, kOutput, kIf, kFor, kSet };
++  Kind kind = Kind::kText;
++  std::string text;
++  ExprPtr expr;
++  std::string loop_var;
++  ExprPtr iterable;
++  std::vector<std::unique_ptr<Node>> body;
++  struct Branch {
++    ExprPtr cond;
++    std::vector<std::unique_ptr<Node>> body;
++  };
++  std::vector<Branch> branches;
++  std::vector<std::unique_ptr<Node>> else_body;
++};
++
++using NodePtr = std::unique_ptr<Node>;
++
++class TemplateParser {
++ public:
++  explicit TemplateParser(std::vector<RawToken> tokens)
++      : tokens_(std::move(tokens)) {}
++
++  std::vector<NodePtr> Parse() {
++    std::string stop;
++    std::string rest;
++    auto nodes = ParseUntil("", "", &stop, &rest);
++    if (!stop.empty()) Fail("unexpected tag '" + stop + "'");
++    return nodes;
++  }
++
++ private:
++  static std::string FirstWord(const std::string& s) {
++    size_t pos = 0;
++    while (pos < s.size() &&
++           !std::isspace(static_cast<unsigned char>(s[pos]))) {
++      ++pos;
++    }
++    return s.substr(0, pos);
++  }
++
++  static std::string Rest(const std::string& s) {
++    size_t pos = 0;
++    while (pos < s.size() &&
++           !std::isspace(static_cast<unsigned char>(s[pos]))) {
++      ++pos;
++    }
++    while (pos < s.size() &&
++           std::isspace(static_cast<unsigned char>(s[pos]))) {
++      ++pos;
++    }
++    return s.substr(pos);
++  }
++
++  std::vector<NodePtr> ParseUntil(const std::string& stop_a,
++                                  const std::string& stop_b,
++                                  std::string* found_stop,
++                                  std::string* found_rest) {
++    std::vector<NodePtr> nodes;
++    while (index_ < tokens_.size()) {
++      const RawToken& tok = tokens_[index_];
++      if (tok.type == RawToken::Type::kText) {
++        auto n = std::make_unique<Node>();
++        n->kind = Node::Kind::kText;
++        n->text = tok.text;
++        nodes.push_back(std::move(n));
++        ++index_;
++        continue;
++      }
++      if (tok.type == RawToken::Type::kComment) {
++        ++index_;
++        continue;
++      }
++      if (tok.type == RawToken::Type::kOutput) {
++        auto n = std::make_unique<Node>();
++        n->kind = Node::Kind::kOutput;
++        ExprParser parser(tok.text);
++        n->expr = parser.Parse();
++        nodes.push_back(std::move(n));
++        ++index_;
++        continue;
++      }
++      const std::string word = FirstWord(tok.text);
++      if ((!stop_a.empty() && word == stop_a) ||
++          (!stop_b.empty() && word == stop_b)) {
++        *found_stop = word;
++        *found_rest = Rest(tok.text);
++        ++index_;
++        return nodes;
++      }
++      if (word == "if") {
++        nodes.push_back(ParseIf(Rest(tok.text)));
++        continue;
++      }
++      if (word == "for") {
++        nodes.push_back(ParseFor(Rest(tok.text)));
++        continue;
++      }
++      if (word == "set") {
++        nodes.push_back(ParseSet(Rest(tok.text)));
++        ++index_;
++        continue;
++      }
++      if (word == "macro") {
++        // Skip macro definitions (and their bodies) until the matching
++        // endmacro; macro invocation is not supported by this fallback.
++        int depth = 1;
++        ++index_;
++        while (index_ < tokens_.size() && depth > 0) {
++          if (tokens_[index_].type == RawToken::Type::kStmt) {
++            const std::string w = FirstWord(tokens_[index_].text);
++            if (w == "macro") {
++              ++depth;
++            } else if (w == "endmacro") {
++              --depth;
++            }
++          }
++          ++index_;
++        }
++        continue;
++      }
++      if (word == "generation" || word == "endgeneration") {
++        ++index_;
++        continue;
++      }
++      if (word == "elif" || word == "else" || word == "endif" ||
++          word == "endfor" || word == "endmacro") {
++        *found_stop = word;
++        *found_rest = Rest(tok.text);
++        ++index_;
++        return nodes;
++      }
++      // Skip unknown/preprocessor tags gracefully by ignoring them.
++      ++index_;
++    }
++    if (!stop_a.empty()) Fail("missing closing tag for block");
++    *found_stop = "";
++    *found_rest = "";
++    return nodes;
++  }
++
++  NodePtr ParseIf(const std::string& cond_text) {
++    auto node = std::make_unique<Node>();
++    node->kind = Node::Kind::kIf;
++    ++index_;
++    Node::Branch first;
++    {
++      ExprParser parser(cond_text);
++      first.cond = parser.Parse();
++    }
++    std::string stop;
++    std::string rest;
++    first.body = ParseUntil("elif", "else", &stop, &rest);
++    node->branches.push_back(std::move(first));
++    while (stop == "elif") {
++      Node::Branch branch;
++      {
++        ExprParser parser(rest);
++        branch.cond = parser.Parse();
++      }
++      branch.body = ParseUntil("elif", "else", &stop, &rest);
++      node->branches.push_back(std::move(branch));
++    }
++    if (stop == "else") {
++      node->else_body = ParseUntil("endif", "", &stop, &rest);
++    }
++    if (stop != "endif") Fail("missing endif");
++    return node;
++  }
++
++  NodePtr ParseFor(const std::string& text) {
++    size_t pos = 0;
++    while (pos < text.size() &&
++           !std::isspace(static_cast<unsigned char>(text[pos]))) {
++      ++pos;
++    }
++    std::string var = text.substr(0, pos);
++    while (pos < text.size() &&
++           std::isspace(static_cast<unsigned char>(text[pos]))) {
++      ++pos;
++    }
++    if (text.compare(pos, 2, "in") != 0) {
++      Fail("malformed for tag: expected 'in'");
++    }
++    pos += 2;
++    std::string iter_text = text.substr(pos);
++    auto node = std::make_unique<Node>();
++    node->kind = Node::Kind::kFor;
++    node->loop_var = var;
++    {
++      ExprParser parser(iter_text);
++      node->iterable = parser.Parse();
++    }
++    ++index_;
++    std::string stop;
++    std::string rest;
++    node->body = ParseUntil("endfor", "", &stop, &rest);
++    if (stop != "endfor") Fail("missing endfor");
++    return node;
++  }
++
++  NodePtr ParseSet(const std::string& text) {
++    size_t eq = std::string::npos;
++    for (size_t i = 0; i < text.size(); ++i) {
++      if (text[i] == '=' && (i + 1 >= text.size() || text[i + 1] != '=') &&
++          (i == 0 || (text[i - 1] != '!' && text[i - 1] != '=' &&
++                      text[i - 1] != '<' && text[i - 1] != '>'))) {
++        eq = i;
++        break;
++      }
++    }
++    if (eq == std::string::npos) Fail("malformed set tag: missing '='");
++    std::string target = text.substr(0, eq);
++    std::string value_text = text.substr(eq + 1);
++    auto trim = [](std::string s) {
++      size_t b = 0;
++      while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
++        ++b;
++      }
++      size_t e = s.size();
++      while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
++        --e;
++      }
++      return s.substr(b, e - b);
++    };
++    target = trim(target);
++    value_text = trim(value_text);
++    auto node = std::make_unique<Node>();
++    node->kind = Node::Kind::kSet;
++    node->text = target;
++    ExprParser parser(value_text);
++    node->expr = parser.Parse();
++    return node;
++  }
++
++  std::vector<RawToken> tokens_;
++  size_t index_ = 0;
++};
++
++// ---------------------------------------------------------------------------
++// Renderer
++// ---------------------------------------------------------------------------
++
++class Renderer {
++ public:
++  explicit Renderer(std::vector<Evaluator::Scope> scopes)
++      : scopes_(std::move(scopes)) {}
++
++  std::string Render(const std::vector<NodePtr>& nodes) {
++    out_.clear();
++    RenderNodes(nodes);
++    return out_;
++  }
++
++ private:
++  Json Eval(const Expr& e) {
++    Evaluator evaluator(&scopes_);
++    return evaluator.Eval(e);
++  }
++
++  void RenderNodes(const std::vector<NodePtr>& nodes) {
++    for (const auto& node : nodes) {
++      switch (node->kind) {
++        case Node::Kind::kText:
++          out_ += node->text;
++          break;
++        case Node::Kind::kOutput: {
++          const Json value = Eval(*node->expr);
++          out_ += ToOutputString(value);
++          break;
++        }
++        case Node::Kind::kIf: {
++          bool taken = false;
++          for (const auto& branch : node->branches) {
++            if (IsTruthy(Eval(*branch.cond))) {
++              RenderNodes(branch.body);
++              taken = true;
++              break;
++            }
++          }
++          if (!taken) RenderNodes(node->else_body);
++          break;
++        }
++        case Node::Kind::kFor:
++          RenderFor(*node);
++          break;
++        case Node::Kind::kSet:
++          RenderSet(*node);
++          break;
++      }
++    }
++  }
++
++  void RenderFor(const Node& node) {
++    const Json iterable = Eval(*node.iterable);
++    std::vector<Json> items;
++    if (iterable.is_array()) {
++      for (const auto& item : iterable) items.push_back(item);
++    } else if (iterable.is_object()) {
++      for (auto it = iterable.begin(); it != iterable.end(); ++it) {
++        items.push_back(it.key());
++      }
++    } else if (iterable.is_string()) {
++      for (char c : iterable.get<std::string>()) {
++        items.push_back(std::string(1, c));
++      }
++    } else if (iterable.is_null()) {
++      // Iterating undefined yields nothing.
++    } else {
++      Fail("value is not iterable in for loop");
++    }
++    if (items.empty()) {
++      RenderNodes(node.else_body);
++      return;
++    }
++    scopes_.emplace_back();
++    Json loop = Json::object();
++    const size_t loop_scope_index = scopes_.size() - 1;
++    for (size_t i = 0; i < items.size(); ++i) {
++      // Restore loop frame each iteration (an inner set must not leak).
++      Evaluator::Scope iter_scope;
++      iter_scope[node.loop_var] = items[i];
++      loop["index"] = static_cast<int64_t>(i + 1);
++      loop["index0"] = static_cast<int64_t>(i);
++      loop["first"] = (i == 0);
++      loop["last"] = (i + 1 == items.size());
++      loop["length"] = static_cast<int64_t>(items.size());
++      loop["revindex"] = static_cast<int64_t>(items.size() - i);
++      loop["revindex0"] = static_cast<int64_t>(items.size() - i - 1);
++      iter_scope["loop"] = loop;
++      scopes_[loop_scope_index] = std::move(iter_scope);
++      RenderNodes(node.body);
++    }
++    scopes_.pop_back();
++  }
++
++  void RenderSet(const Node& node) {
++    const Json value = Eval(*node.expr);
++    const std::string& target = node.text;
++    const size_t dot = target.find('.');
++    if (dot == std::string::npos) {
++      scopes_.back()[target] = value;
++      return;
++    }
++    const std::string base = target.substr(0, dot);
++    const std::string attr = target.substr(dot + 1);
++    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
++      auto found = it->find(base);
++      if (found != it->end() && found->second.is_object()) {
++        found->second[attr] = value;
++        return;
++      }
++    }
++    Fail("cannot assign attribute of undefined namespace '" + base + "'");
++  }
++
++  std::vector<Evaluator::Scope> scopes_;
++  std::string out_;
++};
++
++}  // namespace
+ 
+ struct PromptTemplate::MinijinjaTemplateImpl {
+   std::string source;
+@@ -30,7 +2077,9 @@
+ PromptTemplate::PromptTemplate(absl::string_view template_content)
+     : minijinja_template_(std::make_unique<MinijinjaTemplateImpl>(
+           MinijinjaTemplateImpl{std::string(template_content)})),
+-      capabilities_({.supports_single_turn = false}) {}
++      capabilities_({.supports_single_turn =
++                         template_content.find("is_appending_to_prefill") !=
++                         absl::string_view::npos}) {}
+ 
+ PromptTemplate::~PromptTemplate() = default;
+ 
+@@ -66,8 +2115,42 @@
+ 
+ absl::StatusOr<std::string> PromptTemplate::Apply(
+     const PromptTemplateInput& input) const {
+-  return absl::UnimplementedError(
+-      "Minijinja prompt template engine is disabled in this build.");
++  if (minijinja_template_ == nullptr) {
++    return absl::FailedPreconditionError("PromptTemplate was moved from.");
++  }
++  try {
++    Json context = Json::object();
++    context["messages"] = input.messages;
++    context["tools"] = input.tools;
++    context["add_generation_prompt"] = input.add_generation_prompt;
++    if (input.extra_context.is_object()) {
++      for (auto it = input.extra_context.begin();
++           it != input.extra_context.end(); ++it) {
++        context[it.key()] = it.value();
++      }
++    }
++    context["now"] = absl::ToUnixSeconds(input.now);
++    context["bos_token"] = input.bos_token;
++    context["eos_token"] = input.eos_token;
++
++    const std::string& source = minijinja_template_->source;
++    std::vector<RawToken> tokens = LexTemplate(source);
++    TemplateParser parser(std::move(tokens));
++    std::vector<NodePtr> nodes = parser.Parse();
++
++    std::vector<Evaluator::Scope> scopes(1);
++    for (auto it = context.begin(); it != context.end(); ++it) {
++      scopes.back()[it.key()] = it.value();
++    }
++    Renderer renderer(std::move(scopes));
++    return renderer.Render(nodes);
++  } catch (const RenderError& error) {
++    return absl::InternalError("Failed to apply template: " +
++                               error.message);
++  } catch (const std::exception& error) {
++    return absl::InternalError("Failed to apply template: " +
++                               std::string(error.what()));
++  }
+ }
+ 
+ absl::string_view PromptTemplate::GetTemplateSource() const {
+diff -ruN a/runtime/core/engine_advanced_impl.cc b/runtime/core/engine_advanced_impl.cc
+--- a/runtime/core/engine_advanced_impl.cc	2026-12-22 16:24:32.582836700 +0800
++++ b/runtime/core/engine_advanced_impl.cc	2026-12-22 16:24:32.748836100 +0800
+@@ -497,7 +497,9 @@
+     }
+   }
+   bool hasLlmModelType =
+-      llm_metadata != nullptr && llm_metadata->has_llm_model_type();
++      llm_metadata != nullptr && llm_metadata->has_llm_model_type() &&
++      llm_metadata->llm_model_type().model_type_case() !=
++          proto::LlmModelType::MODEL_TYPE_NOT_SET;
+   absl::Duration tokenizer_duration = absl::ZeroDuration();
+   // This lambda is used to create the tokenizer asynchronously if the model
+   // type is available, such that the tokenizer can be created in parallel with
+@@ -781,7 +783,10 @@
+               ModelType::kTfLiteAudioEncoderHw)));
+       engine_settings_updated = true;
+       ABSL_LOG(INFO) << "Engine settings set.";
+-    } else if (llm_metadata.has_llm_model_type() && !engine_settings_updated) {
++    } else if (llm_metadata.has_llm_model_type() &&
++               llm_metadata.llm_model_type().model_type_case() !=
++                   proto::LlmModelType::MODEL_TYPE_NOT_SET &&
++               !engine_settings_updated) {
+       // Like the non-streaming path, model files with LlmModelType can update
+       // the settings without the tokenizer. They are updated again with the
+       // tokenizer once it is loaded, before the executor is created.
+diff -ruN a/runtime/engine/engine_settings.cc b/runtime/engine/engine_settings.cc
+--- a/runtime/engine/engine_settings.cc	2026-12-22 16:24:32.623836900 +0800
++++ b/runtime/engine/engine_settings.cc	2026-12-22 16:24:32.792220000 +0800
+@@ -464,13 +464,19 @@
+     }
+   }
+ 
+-  if (!metadata.has_llm_model_type()) {
++  if (!metadata.has_llm_model_type() ||
++      metadata.llm_model_type().model_type_case() ==
++          proto::LlmModelType::MODEL_TYPE_NOT_SET) {
+     if (tokenizer != nullptr) {
+       ABSL_ASSIGN_OR_RETURN(*metadata.mutable_llm_model_type(),
+                             InferLlmModelType(metadata, tokenizer));
+-    } else {
++    } else if (!metadata.has_llm_model_type()) {
+       return absl::InvalidArgumentError(
+           "Tokenizer is null and LLM model type is not set.");
++    } else {
++      // Some models ship an empty `llm_model_type` message; treat it as the
++      // generic model type so conversation processing can proceed.
++      metadata.mutable_llm_model_type()->mutable_generic_model();
+     }
+   }
+ 
+diff -ruN a/runtime/util/model_type_utils.cc b/runtime/util/model_type_utils.cc
+--- a/runtime/util/model_type_utils.cc	2026-12-22 16:24:32.665836100 +0800
++++ b/runtime/util/model_type_utils.cc	2026-12-22 16:24:32.835983300 +0800
+@@ -84,7 +84,9 @@
+ 
+ absl::StatusOr<proto::LlmModelType> InferLlmModelType(
+     const proto::LlmMetadata& metadata, Tokenizer* tokenizer) {
+-  if (metadata.has_llm_model_type()) {
++  if (metadata.has_llm_model_type() &&
++      metadata.llm_model_type().model_type_case() !=
++          proto::LlmModelType::MODEL_TYPE_NOT_SET) {
+     return metadata.llm_model_type();
+   }
+ 

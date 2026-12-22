@@ -17,6 +17,7 @@
 #include "mediapipe/tasks/cc/components/containers/embedding_result.h"
 #include "mediapipe/tasks/cc/components/containers/landmark.h"
 #include "mediapipe/tasks/cc/core/base_options.h"
+#include "mediapipe/tasks/cc/vision/core/running_mode.h"
 #include "ai_sdk/common.h"
 
 namespace aisdk {
@@ -30,8 +31,46 @@ inline Status FromAbsl(const absl::Status& status) {
 inline mediapipe::tasks::core::BaseOptions MakeBaseOptions(const ModuleOptions& options) {
   mediapipe::tasks::core::BaseOptions base;
   base.model_asset_path = options.model_path;
-  base.delegate = mediapipe::tasks::core::BaseOptions::CPU;
+  if (options.delegate == static_cast<int>(Delegate::kGpu)) {
+    base.delegate = mediapipe::tasks::core::BaseOptions::Delegate::GPU;
+    mediapipe::tasks::core::BaseOptions::GpuOptions gpu;
+    switch (options.gpu_precision) {
+      case 1:
+        gpu.precision =
+            mediapipe::tasks::core::BaseOptions::GpuOptions::FP16;
+        break;
+      case 2:
+        gpu.precision =
+            mediapipe::tasks::core::BaseOptions::GpuOptions::FP32;
+        break;
+      default:
+        gpu.precision =
+            mediapipe::tasks::core::BaseOptions::GpuOptions::DEFAULT;
+        break;
+    }
+    base.delegate_options = gpu;
+  } else {
+    base.delegate = mediapipe::tasks::core::BaseOptions::Delegate::CPU;
+    if (options.cpu_threads > 0) {
+      mediapipe::tasks::core::BaseOptions::CpuOptions cpu;
+      cpu.num_threads = options.cpu_threads;
+      base.delegate_options = cpu;
+    }
+  }
   return base;
+}
+
+inline mediapipe::tasks::vision::core::RunningMode ToUpstreamRunningMode(
+    RunningMode mode) {
+  switch (mode) {
+    case RunningMode::kVideo:
+      return mediapipe::tasks::vision::core::RunningMode::VIDEO;
+    case RunningMode::kLiveStream:
+      return mediapipe::tasks::vision::core::RunningMode::LIVE_STREAM;
+    case RunningMode::kImage:
+    default:
+      return mediapipe::tasks::vision::core::RunningMode::IMAGE;
+  }
 }
 
 // Converts the SDK RGB/RGBA image into a MediaPipe Image (copies pixels).

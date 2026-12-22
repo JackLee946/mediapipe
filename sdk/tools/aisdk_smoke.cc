@@ -5,10 +5,13 @@
 //   aisdk_smoke.exe <assets_dir>
 // The assets dir should contain the model files and sample images listed below.
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -16,6 +19,7 @@
 
 #include "ai_sdk/audio.h"
 #include "ai_sdk/common.h"
+#include "ai_sdk/retrieval.h"
 #include "ai_sdk/text.h"
 #include "ai_sdk/vision.h"
 
@@ -115,6 +119,9 @@ bool LoadWav(const std::string& path, aisdk::AudioClip* out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Unbuffered so results survive an unexpected crash (e.g. during a GPU
+  // delegate teardown).
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string assets = argc > 1 ? argv[1] : ".";
 
   // -------------------------------------------------------------------------
@@ -375,6 +382,88 @@ int main(int argc, char** argv) {
   }
 
   // -------------------------------------------------------------------------
+  // Vision - VIDEO mode + LIVE_STREAM mode + GPU delegate
+  // -------------------------------------------------------------------------
+  {
+    FaceDetectorOptions opts;
+    opts.model_path = Join(assets, "face_detection_short_range.tflite");
+    opts.running_mode = aisdk::RunningMode::kVideo;
+    std::unique_ptr<aisdk::vision::IFaceDetector> det;
+    auto st = aisdk::vision::CreateFaceDetector(opts, &det);
+    Check(st.ok() && det, "Vision.FaceDetector.Video.Create", st);
+    if (st.ok()) {
+      aisdk::DetectionResult r1;
+      aisdk::DetectionResult r2;
+      auto s1 = det->DetectForVideo(portrait, 0, &r1);
+      auto s2 = det->DetectForVideo(portrait, 33, &r2);
+      Check(s1.ok() && s2.ok() && !r1.detections.empty() &&
+                !r2.detections.empty(),
+            "Vision.FaceDetector.DetectForVideo (frames=" +
+                std::to_string(!r1.detections.empty()) + "," +
+                std::to_string(!r2.detections.empty()) + ")",
+            !s1.ok() ? s1 : s2);
+      det->Close();
+    }
+  }
+  {
+    FaceDetectorOptions opts;
+    opts.model_path = Join(assets, "face_detection_short_range.tflite");
+    opts.running_mode = aisdk::RunningMode::kLiveStream;
+    std::atomic<int> callbacks{0};
+    std::atomic<int> total_detections{0};
+    opts.result_callback =
+        [&](const aisdk::StreamResult<aisdk::DetectionResult>& r) {
+          if (r.status.ok()) {
+            total_detections.fetch_add(
+                static_cast<int>(r.result.detections.size()));
+          }
+          callbacks.fetch_add(1);
+        };
+    std::unique_ptr<aisdk::vision::IFaceDetector> det;
+    auto st = aisdk::vision::CreateFaceDetector(opts, &det);
+    Check(st.ok() && det, "Vision.FaceDetector.LiveStream.Create", st);
+    if (st.ok()) {
+      auto s1 = det->DetectAsync(portrait, 0);
+      auto s2 = det->DetectAsync(portrait, 33);
+      for (int i = 0; i < 200 && callbacks.load() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Check(s1.ok() && s2.ok() && callbacks.load() >= 2 &&
+                total_detections.load() > 0,
+            "Vision.FaceDetector.DetectAsync (callbacks=" +
+                std::to_string(callbacks.load()) + ", detections=" +
+                std::to_string(total_detections.load()) + ")",
+            !s1.ok() ? s1 : s2);
+      det->Close();
+    }
+  }
+  {
+    // GPU delegate: on Windows the LiteRT GPU accelerator
+    // (libLiteRtWebGpuAccelerator.dll) is discovered on PATH / exe directory.
+    ImageClassifierOptions opts;
+    opts.model_path = Join(assets, "mobilenet_v2_1.0_224.tflite");
+    opts.delegate = static_cast<int>(aisdk::Delegate::kGpu);
+    std::unique_ptr<aisdk::vision::IImageClassifier> clf;
+    auto st = aisdk::vision::CreateImageClassifier(opts, &clf);
+    if (st.ok()) {
+      aisdk::ClassificationResult res;
+      auto sc = clf->Classify(objs_img, &res);
+      std::string top = "-";
+      if (sc.ok() && !res.classifications.empty() &&
+          !res.classifications[0].empty()) {
+        top = res.classifications[0][0].category_name;
+      }
+      Check(sc.ok() && !res.classifications.empty(),
+            "Vision.ImageClassifier.GPU.Classify (top=" + top + ")",
+            sc);
+      clf->Close();
+    } else {
+      std::printf("[INFO] Vision.ImageClassifier.GPU unavailable: %.120s\n",
+                  st.message.c_str());
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Audio
   // -------------------------------------------------------------------------
   aisdk::AudioClip speech;
@@ -402,33 +491,38 @@ int main(int argc, char** argv) {
     }
   }
   {
-    AudioEmbedderOptions opts;
-    opts.model_path = Join(assets, "yamnet_embedding_metadata.tflite");
-    opts.l2_normalize = true;
-    std::unique_ptr<aisdk::audio::IAudioEmbedder> ae;
-    auto st = aisdk::audio::CreateAudioEmbedder(opts, &ae);
-    if (!st.ok() && st.message.find("Unsupported file format") !=
-                         std::string::npos) {
-      // Upstream AudioEmbedder is backed by LiteRT-LM EmbeddingEngine, which
-      // accepts only .litertlm or .task bundles with a TF_LITE_PREFILL_DECODE
-      // member; plain yamnet_embedding_metadata.tflite is not supported.
-      std::printf("[SKIP] Audio.AudioEmbedder.Create (model is a plain .tflite; "
-                  "needs .litertlm/.task bundle)\n");
+    // Upstream AudioEmbedder is backed by LiteRT-LM EmbeddingEngine, so the
+    // model must be a .litertlm bundle carrying tf_lite_audio_encoder_hw
+    // sections (plain .tflite models such as yamnet_embedding_metadata are
+    // rejected with "Unsupported file format"). embeddinggemma-2-740m is the
+    // compliant text+vision+audio bundle.
+    const std::string model =
+        Join(assets, "embeddinggemma-2-740m.litertlm");
+    FILE* f = std::fopen(model.c_str(), "rb");
+    if (!f) {
+      std::printf("[SKIP] Audio.AudioEmbedder (model not found: %s)\n",
+                  model.c_str());
     } else {
+      std::fclose(f);
+      AudioEmbedderOptions opts;
+      opts.model_path = model;
+      opts.l2_normalize = true;
+      std::unique_ptr<aisdk::audio::IAudioEmbedder> ae;
+      auto st = aisdk::audio::CreateAudioEmbedder(opts, &ae);
       Check(st.ok() && ae, "Audio.AudioEmbedder.Create", st);
-    }
-    if (st.ok() && ae && has_speech) {
-      std::vector<aisdk::EmbeddingResult> res;
-      st = ae->Embed(speech, &res);
-      Check(st.ok() && !res.empty() && !res[0].embeddings.empty() &&
-                !res[0].embeddings[0].float_embedding.empty(),
-            "Audio.AudioEmbedder.Embed (dim=" +
-                std::to_string(res.empty() || res[0].embeddings.empty()
-                                   ? 0
-                                   : res[0].embeddings[0].float_embedding.size()) +
-                ")",
-            st);
-      ae->Close();
+      if (st.ok() && ae && has_speech) {
+        std::vector<aisdk::EmbeddingResult> res;
+        st = ae->Embed(speech, &res);
+        Check(st.ok() && !res.empty() && !res[0].embeddings.empty() &&
+                  !res[0].embeddings[0].float_embedding.empty(),
+              "Audio.AudioEmbedder.Embed (dim=" +
+                  std::to_string(res.empty() || res[0].embeddings.empty()
+                                     ? 0
+                                     : res[0].embeddings[0].float_embedding.size()) +
+                  ")",
+              st);
+        ae->Close();
+      }
     }
   }
 
@@ -490,6 +584,147 @@ int main(int argc, char** argv) {
                 ", sim=" + std::to_string(sim) + ")",
             st);
       te->Close();
+    }
+  }
+  {
+    const std::string model =
+        Join(assets, "summarization_quant_200m_2modes.litertlm");
+    FILE* f = std::fopen(model.c_str(), "rb");
+    if (!f) {
+      std::printf("[SKIP] Text.TextSummarizer (model not found: %s)\n",
+                  model.c_str());
+    } else {
+      std::fclose(f);
+      aisdk::text::TextSummarizerOptions opts;
+      opts.model_path = model;
+      opts.mode = aisdk::text::kTextSummarizerTldr;
+      std::unique_ptr<aisdk::text::ITextSummarizer> ts;
+      auto st = aisdk::text::CreateTextSummarizer(opts, &ts);
+      Check(st.ok() && ts, "Text.TextSummarizer.Create", st);
+      if (st.ok()) {
+        std::string summary;
+        st = ts->Summarize(
+            "The quick brown fox jumps over the lazy dog. The dog wakes up "
+            "and chases the fox through the forest. A long day ends with "
+            "both animals resting near the river.",
+            &summary);
+        Check(st.ok() && !summary.empty(),
+              "Text.TextSummarizer.Summarize (chars=" +
+                  std::to_string(summary.size()) + ")",
+              st);
+        if (st.ok()) {
+          std::printf("       summary: %.120s\n", summary.c_str());
+        }
+        ts->Close();
+      }
+    }
+  }
+  {
+    const std::string model = Join(assets, "proofread_quant_200m.litertlm");
+    FILE* f = std::fopen(model.c_str(), "rb");
+    if (!f) {
+      std::printf("[SKIP] Text.TextProofreader (model not found: %s)\n",
+                  model.c_str());
+    } else {
+      std::fclose(f);
+      aisdk::text::TextProofreaderOptions opts;
+      opts.model_path = model;
+      std::unique_ptr<aisdk::text::ITextProofreader> tp;
+      auto st = aisdk::text::CreateTextProofreader(opts, &tp);
+      Check(st.ok() && tp, "Text.TextProofreader.Create", st);
+      if (st.ok()) {
+        aisdk::text::TextProofreaderResult res;
+        st = tp->Proofread("She dont likes to go to the school today.", &res);
+        Check(st.ok() && !res.proofread_text.empty(),
+              "Text.TextProofreader.Proofread (corrections=" +
+                  std::to_string(res.corrections.size()) + ")",
+              st);
+        if (st.ok()) {
+          std::printf("       proofread: %.120s\n",
+                      res.proofread_text.c_str());
+        }
+        tp->Close();
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Retrieval (UniversalEmbedder + SemanticRetriever)
+  // -------------------------------------------------------------------------
+  {
+    const std::string model = Join(assets, "embeddinggemma-2-text-270m.litertlm");
+    FILE* f = std::fopen(model.c_str(), "rb");
+    if (!f) {
+      std::printf("[SKIP] Retrieval.UniversalEmbedder (model not found)\n");
+    } else {
+      std::fclose(f);
+      aisdk::retrieval::UniversalEmbedderOptions opts;
+      opts.model_path = model;
+      opts.l2_normalize = true;
+      std::unique_ptr<aisdk::retrieval::IUniversalEmbedder> ue;
+      auto st = aisdk::retrieval::CreateUniversalEmbedder(opts, &ue);
+      Check(st.ok() && ue, "Retrieval.UniversalEmbedder.Create", st);
+      if (st.ok()) {
+        aisdk::EmbeddingResult r1;
+        st = ue->EmbedText("what a great and fantastic trip", &r1);
+        aisdk::EmbeddingResult r2;
+        auto st2 = ue->EmbedText("it's a charming and often affecting journey",
+                                 &r2);
+        Check(st.ok() && st2.ok() && !r1.embeddings.empty() &&
+                  !r1.embeddings[0].float_embedding.empty(),
+              "Retrieval.UniversalEmbedder.EmbedText (dim=" +
+                  std::to_string(r1.embeddings.empty()
+                                     ? 0
+                                     : r1.embeddings[0].float_embedding.size()) +
+                  ")",
+              st);
+        ue->Close();
+      }
+    }
+  }
+  {
+    const std::string model = Join(assets, "embeddinggemma-2-text-270m.litertlm");
+    FILE* f = std::fopen(model.c_str(), "rb");
+    if (!f) {
+      std::printf("[SKIP] Retrieval.SemanticRetriever (model not found)\n");
+    } else {
+      std::fclose(f);
+      aisdk::retrieval::SemanticRetrieverOptions opts;
+      opts.embedder_model_path = model;
+      opts.database_path = "";  // in-memory
+      opts.embedding_dimension = 768;
+      std::unique_ptr<aisdk::retrieval::ISemanticRetriever> sr;
+      auto st = aisdk::retrieval::CreateSemanticRetriever(opts, &sr);
+      Check(st.ok() && sr, "Retrieval.SemanticRetriever.Create", st);
+      if (st.ok()) {
+        st = sr->InsertDocument(
+            "doc1",
+            "A delicious cheeseburger with melted cheese and fresh lettuce.",
+            {{"category", "food"}});
+        Check(st.ok(), "Retrieval.SemanticRetriever.InsertDocument", st);
+        if (st.ok()) {
+          std::vector<std::string> ids;
+          auto st_ids = sr->GetAllRecordIds(&ids);
+          Check(st_ids.ok() && !ids.empty(),
+                "Retrieval.SemanticRetriever.GetAllRecordIds (" +
+                    std::to_string(ids.size()) + ")",
+                st_ids);
+          std::vector<aisdk::retrieval::RetrievalRecord> results;
+          auto st_r =
+              sr->Retrieve("burger with cheese", 3, 0.0f, &results);
+          Check(st_r.ok() && !results.empty(),
+                "Retrieval.SemanticRetriever.Retrieve (hits=" +
+                    std::to_string(results.size()) + ")",
+                st_r);
+          if (!results.empty()) {
+            std::printf("       top id=%s score=%.4f\n",
+                        results[0].id.c_str(), results[0].score);
+          }
+          auto st_del = sr->DeleteAll();
+          Check(st_del.ok(), "Retrieval.SemanticRetriever.DeleteAll", st_del);
+        }
+        sr->Close();
+      }
     }
   }
 

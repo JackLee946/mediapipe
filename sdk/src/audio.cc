@@ -59,6 +59,14 @@ class AudioClassifierImpl : public IAudioClassifier {
     return Status::Ok();
   }
 
+  Status ClassifyAsync(const AudioClip& clip, int64_t timestamp_ms) override {
+    if (!impl_) return Status::Error(9, "AudioClassifier is closed");
+    if (clip.samples.empty()) return Status::Error(3, "audio clip is empty");
+    return FromAbsl(impl_->ClassifyAsync(ToMatrix(clip),
+                                         static_cast<double>(clip.sample_rate),
+                                         timestamp_ms));
+  }
+
   Status Close() override {
     if (!impl_) return Status::Ok();
     Status st = FromAbsl(impl_->Close());
@@ -114,15 +122,39 @@ class AudioEmbedderImpl : public IAudioEmbedder {
 Status CreateAudioClassifier(const AudioClassifierOptions& options,
                              std::unique_ptr<IAudioClassifier>* out) {
   if (!out) return Status::Error(3, "out is null");
+  if (options.running_mode == AudioRunningMode::kStream &&
+      !options.result_callback) {
+    return Status::Error(3,
+                         "audio stream mode requires result_callback to be set");
+  }
   auto opts = std::make_unique<
       mediapipe::tasks::audio::audio_classifier::AudioClassifierOptions>();
   opts->base_options = MakeBaseOptions(options);
   opts->running_mode =
-      mediapipe::tasks::audio::core::RunningMode::AUDIO_CLIPS;
+      options.running_mode == AudioRunningMode::kStream
+          ? mediapipe::tasks::audio::core::RunningMode::AUDIO_STREAM
+          : mediapipe::tasks::audio::core::RunningMode::AUDIO_CLIPS;
   opts->classifier_options.max_results = options.max_results;
   opts->classifier_options.score_threshold = options.score_threshold;
   opts->classifier_options.category_allowlist = options.category_allowlist;
   opts->classifier_options.category_denylist = options.category_denylist;
+  if (options.result_callback) {
+    auto callback = options.result_callback;
+    opts->result_callback =
+        [callback](absl::StatusOr<mediapipe::tasks::audio::audio_classifier::
+                                      AudioClassifierResult> result) {
+          StreamResult<std::vector<ClassificationResult>> stream;
+          if (result.ok()) {
+            ClassificationResult out;
+            aisdk::internal::ConvertClassificationsToResult(*result, &out);
+            stream.timestamp_ms = out.timestamp_ms;
+            stream.result.push_back(std::move(out));
+          } else {
+            stream.status = FromAbsl(result.status());
+          }
+          callback(stream);
+        };
+  }
   auto res =
       mediapipe::tasks::audio::audio_classifier::AudioClassifier::Create(
           std::move(opts));

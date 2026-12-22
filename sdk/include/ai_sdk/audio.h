@@ -17,6 +17,12 @@ struct AudioClassifierOptions : ModuleOptions {
   float score_threshold = 0.0f;
   std::vector<std::string> category_allowlist;
   std::vector<std::string> category_denylist;
+  // kClips: synchronous Classify() over a whole clip.
+  // kStream: asynchronous ClassifyAsync() blocks, results delivered to
+  // result_callback.
+  AudioRunningMode running_mode = AudioRunningMode::kClips;
+  std::function<void(const StreamResult<std::vector<ClassificationResult>>&)>
+      result_callback;
 };
 
 class IAudioClassifier : public IModule {
@@ -25,6 +31,9 @@ class IAudioClassifier : public IModule {
   // chunk (timestamp_ms set when the clip is split).
   virtual Status Classify(const AudioClip& clip,
                           std::vector<ClassificationResult>* results) = 0;
+  // Stream mode: feeds a block of audio starting at timestamp_ms. The
+  // underlying task may invoke result_callback multiple times per block.
+  virtual Status ClassifyAsync(const AudioClip& clip, int64_t timestamp_ms) = 0;
 };
 
 AISDK_API Status CreateAudioClassifier(const AudioClassifierOptions& options,

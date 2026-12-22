@@ -16,6 +16,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = [
     "//mediapipe/tasks:__subpackages__",
+    "//sdk:__subpackages__",
 ])
 
 licenses(["notice"])

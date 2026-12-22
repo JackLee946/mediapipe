@@ -44,6 +44,7 @@ const UINT kRunTextId = 1008;
 const UINT kResultEditId = 1009;
 const UINT kStatusStaticId = 1010;
 const UINT kVisionComboId = 1011;
+const UINT kGpuCheckId = 1012;
 
 const wchar_t kModelDirDefault[] = L"models";
 
@@ -206,6 +207,8 @@ class CMainFrame : public CFrameWnd {
   void AppendResult(const CString& text);
   void ClearResult();
   void LoadImageFile(const CString& path);
+  void ApplyDelegate(aisdk::ModuleOptions* opts) const;
+  void OnToggleGpu();
   void SetPreview(std::vector<uint8_t>&& rgb, int w, int h);
   CString ModelPath(const wchar_t* name);
 
@@ -229,6 +232,7 @@ class CMainFrame : public CFrameWnd {
   // Controls.
   CButton btn_open_image_;
   CComboBox combo_vision_;
+  CButton check_gpu_;
   CButton btn_run_vision_;
   CButton btn_save_result_;
   CButton btn_open_wav_;
@@ -267,6 +271,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
   ON_BN_CLICKED(kOpenWavId, &CMainFrame::OnOpenWav)
   ON_BN_CLICKED(kRunAudioId, &CMainFrame::OnRunAudio)
   ON_BN_CLICKED(kRunTextId, &CMainFrame::OnRunText)
+  ON_BN_CLICKED(kGpuCheckId, &CMainFrame::OnToggleGpu)
 END_MESSAGE_MAP()
 
 CMainFrame::CMainFrame() {
@@ -281,6 +286,8 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
                          kOpenImageId);
   combo_vision_.Create(WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
                        CRect(0, 0, 0, 0), this, kVisionComboId);
+  check_gpu_.Create(L"GPU", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                    CRect(0, 0, 0, 0), this, kGpuCheckId);
   btn_run_vision_.Create(L"Run Vision", btn_style, CRect(0, 0, 0, 0), this,
                          kRunVisionId);
   btn_save_result_.Create(L"Save Result...", btn_style, CRect(0, 0, 0, 0), this,
@@ -311,6 +318,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
       reinterpret_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT)));
   btn_open_image_.SetFont(font);
   combo_vision_.SetFont(font);
+  check_gpu_.SetFont(font);
   btn_run_vision_.SetFont(font);
   btn_save_result_.SetFont(font);
   btn_open_wav_.SetFont(font);
@@ -379,6 +387,8 @@ void CMainFrame::LayoutControls(int cx, int cy) {
   x += 104;
   combo_vision_.MoveWindow(x, kTop, 190, 240);
   x += 198;
+  check_gpu_.MoveWindow(x, kTop + 3, 52, kRowH);
+  x += 56;
   btn_run_vision_.MoveWindow(x, kTop, 88, kRowH);
   x += 96;
   btn_save_result_.MoveWindow(x, kTop, 96, kRowH);
@@ -520,6 +530,14 @@ void CMainFrame::SetPreview(std::vector<uint8_t>&& rgb, int w, int h) {
   UpdateWindow();
 }
 
+void CMainFrame::ApplyDelegate(aisdk::ModuleOptions* opts) const {
+  if (check_gpu_.GetCheck() == BST_CHECKED) {
+    opts->delegate = static_cast<int>(aisdk::Delegate::kGpu);
+  } else {
+    opts->delegate = static_cast<int>(aisdk::Delegate::kCpu);
+  }
+}
+
 void CMainFrame::LoadImageFile(const CString& path) {
   std::vector<uint8_t> rgb;
   int w = 0, h = 0;
@@ -585,6 +603,21 @@ void CMainFrame::OnOpenWav() {
                 wav_clip_.samples.size(), wav_clip_.sample_rate));
 }
 
+void CMainFrame::OnToggleGpu() {
+  // The delegate is chosen when a module is created: drop cached modules so
+  // the next run picks up the newly selected delegate.
+  face_det_.reset();
+  face_lm_.reset();
+  hand_lm_.reset();
+  pose_lm_.reset();
+  holistic_lm_.reset();
+  gesture_.reset();
+  object_det_.reset();
+  img_cls_.reset();
+  img_emb_.reset();
+  img_seg_.reset();
+}
+
 void CMainFrame::OnRunVision() {
   if (img_rgb_.empty()) {
     AfxMessageBox(L"Open an image first.", MB_ICONINFORMATION);
@@ -612,6 +645,7 @@ void CMainFrame::OnRunVision() {
       if (!face_det_) {
         aisdk::vision::FaceDetectorOptions o;
         o.model_path = ToAnsi(ModelPath(L"face_detection_short_range.tflite"));
+        ApplyDelegate(&o);
         st = aisdk::vision::CreateFaceDetector(o, &face_det_);
         if (!st.ok()) break;
       }
@@ -638,6 +672,7 @@ void CMainFrame::OnRunVision() {
       if (!face_lm_) {
         aisdk::vision::FaceLandmarkerOptions o;
         o.model_path = ToAnsi(ModelPath(L"face_landmarker_v2_with_blendshapes.task"));
+        ApplyDelegate(&o);
         o.output_face_blendshapes = true;
         o.output_facial_transformation_matrixes = true;
         st = aisdk::vision::CreateFaceLandmarker(o, &face_lm_);
@@ -670,6 +705,7 @@ void CMainFrame::OnRunVision() {
       if (!hand_lm_) {
         aisdk::vision::HandLandmarkerOptions o;
         o.model_path = ToAnsi(ModelPath(L"hand_landmarker.task"));
+        ApplyDelegate(&o);
         o.num_hands = 2;
         st = aisdk::vision::CreateHandLandmarker(o, &hand_lm_);
         if (!st.ok()) break;
@@ -697,6 +733,7 @@ void CMainFrame::OnRunVision() {
       if (!pose_lm_) {
         aisdk::vision::PoseLandmarkerOptions o;
         o.model_path = ToAnsi(ModelPath(L"pose_landmarker.task"));
+        ApplyDelegate(&o);
         o.output_segmentation_masks = true;
         st = aisdk::vision::CreatePoseLandmarker(o, &pose_lm_);
         if (!st.ok()) break;
@@ -723,6 +760,7 @@ void CMainFrame::OnRunVision() {
         aisdk::vision::HolisticLandmarkerOptions o;
         o.model_path =
             ToAnsi(ModelPath(L"holistic_landmarker.task"));
+        ApplyDelegate(&o);
         st = aisdk::vision::CreateHolisticLandmarker(o, &holistic_lm_);
         if (!st.ok()) break;
       }
@@ -755,6 +793,7 @@ void CMainFrame::OnRunVision() {
       if (!gesture_) {
         aisdk::vision::GestureRecognizerOptions o;
         o.model_path = ToAnsi(ModelPath(L"gesture_recognizer.task"));
+        ApplyDelegate(&o);
         o.num_hands = 2;
         st = aisdk::vision::CreateGestureRecognizer(o, &gesture_);
         if (!st.ok()) break;
@@ -784,6 +823,7 @@ void CMainFrame::OnRunVision() {
       if (!object_det_) {
         aisdk::vision::ObjectDetectorOptions o;
         o.model_path = ToAnsi(ModelPath(L"coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.tflite"));
+        ApplyDelegate(&o);
         o.max_results = 10;
         o.score_threshold = 0.3f;
         st = aisdk::vision::CreateObjectDetector(o, &object_det_);
@@ -815,6 +855,7 @@ void CMainFrame::OnRunVision() {
       if (!img_cls_) {
         aisdk::vision::ImageClassifierOptions o;
         o.model_path = ToAnsi(ModelPath(L"mobilenet_v2_1.0_224.tflite"));
+        ApplyDelegate(&o);
         o.max_results = 5;
         st = aisdk::vision::CreateImageClassifier(o, &img_cls_);
         if (!st.ok()) break;
@@ -840,6 +881,7 @@ void CMainFrame::OnRunVision() {
       if (!img_emb_) {
         aisdk::vision::ImageEmbedderOptions o;
         o.model_path = ToAnsi(ModelPath(L"mobilenet_v3_small_100_224_embedder.tflite"));
+        ApplyDelegate(&o);
         o.l2_normalize = true;
         st = aisdk::vision::CreateImageEmbedder(o, &img_emb_);
         if (!st.ok()) break;
@@ -865,6 +907,7 @@ void CMainFrame::OnRunVision() {
       if (!img_seg_) {
         aisdk::vision::ImageSegmenterOptions o;
         o.model_path = ToAnsi(ModelPath(L"deeplabv3.tflite"));
+        ApplyDelegate(&o);
         o.output_category_mask = true;
         o.output_confidence_masks = true;
         st = aisdk::vision::CreateImageSegmenter(o, &img_seg_);
