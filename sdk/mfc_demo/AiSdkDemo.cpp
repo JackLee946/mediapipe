@@ -740,19 +740,19 @@ void CMainFrame::RenderPreview(HDC dc, const CRect& rc) {
                 &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     return;
   }
-  // Fit into the preview rect preserving aspect ratio.
+  // Scale the frame to fit the preview rect (both up and down) while
+  // preserving the aspect ratio.
   const int avail_w = rc.Width() - 8;
   const int avail_h = rc.Height() - 8;
   int dw = prev_dib_w_;
   int dh = prev_dib_h_;
-  if (dw > avail_w) {
-    dh = dh * avail_w / dw;
-    dw = avail_w;
-  }
-  if (dh > avail_h) {
-    dw = dw * avail_h / dh;
-    dh = avail_h;
-  }
+  const double scale_w =
+      static_cast<double>(avail_w) / static_cast<double>(prev_dib_w_);
+  const double scale_h =
+      static_cast<double>(avail_h) / static_cast<double>(prev_dib_h_);
+  const double scale = std::min(scale_w, scale_h);
+  dw = static_cast<int>(prev_dib_w_ * scale + 0.5);
+  dh = static_cast<int>(prev_dib_h_ * scale + 0.5);
   if (dw < 1) dw = 1;
   if (dh < 1) dh = 1;
   const int ox = rc.left + (rc.Width() - dw) / 2;
